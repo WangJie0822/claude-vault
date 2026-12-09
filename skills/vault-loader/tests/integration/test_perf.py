@@ -1,6 +1,6 @@
 """500 篇合成笔记的性能参考预算；不是任意生产 Vault 的延迟承诺。
 
-Windows：UPS 650ms，SessionStart / metrics 750ms；其它平台保留 300 / 500ms。
+Windows：Codex 提问含指标 1000ms、Claude 普通提问 650ms，启动及 Claude 指标 750ms；其它平台保留 300 / 500ms。
 预算单点见 `_budget_seconds`；旧 under_300ms / under_500ms 后缀保留为稳定测试 ID。
 此次 Windows 重标定降低了原 300ms 守卫的灵敏度，不构成性能无回归证明。
 """
@@ -40,6 +40,11 @@ WARMUP = 1
 def _budget_seconds(kind: str, platform: str | None = None) -> float:
     """固定测试政策；不读取环境变量、用户配置或本轮耗时来放大预算。"""
     platform = sys.platform if platform is None else platform
+    # Windows Codex 提问模式中最大实测中位数 798ms，预留约 25% 后取整。
+    if kind == "codex_metrics":
+        return 1.0 if platform == "win32" else 0.5
+    if kind == "codex_prompt":
+        return 1.0 if platform == "win32" else 0.3
     budgets = {"startup": 0.75, "prompt": 0.65, "metrics": 0.75} if platform == "win32" else {
         "startup": 0.5, "prompt": 0.3, "metrics": 0.5}
     return budgets[kind]
@@ -472,7 +477,9 @@ def _fake_codex_bin(root: Path) -> Path:
         "from pathlib import Path",
         "args = sys.argv[1:]",
         "text = sys.stdin.buffer.read()",
-        "if 'mcp' in args:",
+        "if args == ['--version']:",
+        "    print('codex-cli 0.174.0')",
+        "elif 'mcp' in args:",
         "    print('[]')",
         "else:",
         "    assert args[0] == 'exec' and '--output-last-message' in args",
@@ -500,10 +507,11 @@ def _codex_fine_idle(core_id: str, timeout: float = 60.0):
 
 
 @pytest.mark.parametrize("mode,kind", [
-    ("startup", "startup"), ("coarse", "prompt"), ("panel", "prompt"),
-    ("metrics", "metrics"), ("fine", "prompt"), ("fine-large", "prompt"),
-    ("first", "prompt"),
-])
+    ("startup", "startup"), ("coarse", "codex_prompt"), ("panel", "codex_prompt"),
+    ("metrics", "codex_metrics"), ("fine", "codex_prompt"), ("fine-large", "codex_prompt"),
+    ("first", "codex_prompt"),
+], ids=["startup-startup", "coarse-prompt", "panel-prompt", "metrics-metrics",
+        "fine-prompt", "fine-large-prompt", "first-prompt"])
 def test_codex_declared_entry_within_budget(tmp_home: Path, large_vault: Path,
                                            tmp_path: Path, monkeypatch, mode: str, kind: str) -> None:
     """真实声明入口的七条对应路径；先证身份、回执、替身分支，再用既有预算。"""

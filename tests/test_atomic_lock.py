@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+
 import pytest
 
 from context_vault.atomic import lease_lock
@@ -21,17 +23,33 @@ def test_live_stale_owner_is_not_taken_over(tmp_path):
                 pass
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows 进程句柄")
+def test_windows_owner_lifetime(tmp_path, monkeypatch):
+    """即使父进程持有句柄，已退出的子进程也不能占用软租约。"""
+    import subprocess
+    import sys
+    from context_vault.atomic import _owner_alive
+
+    lock = tmp_path / "owner.lock"
+    monkeypatch.setattr(os, "kill", lambda *args: pytest.fail("Windows 不得向锁属主发送信号"))
+    with subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE) as child:
+        try:
+            lock.write_text(f"{child.pid} 0 owner", encoding="ascii")
+            assert _owner_alive(lock)
+        finally:
+            child.communicate(b"done\n", timeout=10)
+        assert child.returncode == 0
+        assert not _owner_alive(lock)
+    for invalid in ("0", "-1", "4294967296"):
+        lock.write_text(invalid, encoding="ascii")
+        assert _owner_alive(lock)
+
+
 def test_dead_owner_lock_is_reclaimed(tmp_path):
     """属主进程已死的陈旧锁必须被接管。
 
-    此前这条分支在 Windows 上是**死代码**：`os.kill(pid, 0)` 对不存在的 PID 抛的是
-    `OSError(errno=EINVAL, winerror=87)` 而非 `ProcessLookupError`，被归进「歧义 =>
-    保守判活」。后果是任何被硬杀的 hook 留下的 `.lock` 永久卡死该目标——去重与事件
-    幂等静默失效，每轮还固定多付 timeout 秒。
-
     既有两条用例只覆盖 `_owner_alive -> True`，把它整体换成 `return True` 也全绿。
     """
-    import os
     import time
 
     from context_vault.atomic import _owner_alive, update_json
@@ -62,7 +80,6 @@ def test_hard_stale_lock_is_reclaimed_even_when_owner_looks_alive(tmp_path, monk
     lock = tmp_path / "state.json.lock"
     lock.write_text("1 0 stillalive", encoding="ascii")
     old = time.time() - 48 * 3600
-    import os
     os.utime(lock, (old, old))
     monkeypatch.setattr(atomic, "_owner_alive", lambda _p: True)   # 恒判活
 

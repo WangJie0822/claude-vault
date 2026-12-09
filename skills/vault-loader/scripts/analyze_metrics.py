@@ -235,7 +235,7 @@ class _Acc:
                  "supp_delivered_sum", "supp_late_sum", "echo_mismatch_sum",
                  "catalog_n", "catalog_sum", "catalog_dropped_sum", "catalog_dropped_rounds",
                  "summary_layer_sum", "vault_reads_sum", "vault_reads_injected_sum",
-                 "degraded", "fine_calls_by_session", "bytes_by_session",
+                 "degraded", "diagnostics", "fine_calls_by_session", "bytes_by_session",
                  "fine_fail_sum", "fine_on_n", "fine_supp_only_n", "fine_noacct_n",
                  "supp_on_n", "supp_off_n", "catalog_on_n", "catalog_off_n")
 
@@ -282,6 +282,7 @@ class _Acc:
         self.catalog_n = self.catalog_sum = self.catalog_dropped_sum = self.catalog_dropped_rounds = 0
         self.summary_layer_sum = self.vault_reads_sum = self.vault_reads_injected_sum = 0
         self.degraded: Counter = Counter()
+        self.diagnostics = Counter()
         self.fine_calls_by_session: dict = {}
         self.bytes_by_session: dict = {}
         # `n_fine_done` 是并账的调用数、含失败的，失败数单独累加
@@ -594,6 +595,12 @@ def _acc_fine(r: dict, a: _Acc) -> None:
         b = r.get("bytes_sent")         # 会话累计值：取每会话最大的那一轮
         if _finite(b):
             a.bytes_by_session[sess] = max(a.bytes_by_session.get(sess, 0), int(b))
+    if isinstance(r.get("fine_diagnostics"), list):
+        from scripts._fine_state import diagnostic
+        for item in r["fine_diagnostics"]:
+            if isinstance(item, dict):
+                data = diagnostic(item)
+                a.diagnostics[" / ".join(data.values())] += 1
     deg = r.get("degraded")
     if isinstance(deg, list):
         for d in deg:
@@ -670,7 +677,7 @@ def _acc_to_dict(a: _Acc) -> dict:
         "fine_calls_dist": dict(Counter(_call_bucket(n) for n in a.fine_calls_by_session.values())),
         "bytes_session_median": (statistics.median(a.bytes_by_session.values())
                                  if a.bytes_by_session else None),
-        "degraded_dist": dict(a.degraded),
+        "degraded_dist": dict(a.degraded), "diagnostics": dict(a.diagnostics),
         "fine_fail_sum": a.fine_fail_sum, "fine_on_n": a.fine_on_n,
         "fine_supp_only_n": a.fine_supp_only_n, "fine_noacct_n": a.fine_noacct_n,
         "supp_on_n": a.supp_on_n, "supp_off_n": a.supp_off_n,
@@ -948,6 +955,10 @@ def _render_fine(s: dict) -> list:
     if rel + irr:
         lines.append(f"补充标注：相关 {rel} / 不相关 {irr}（无关率 {irr / (rel + irr):.1%}，"
                      f"另有「不确定」{ann.get('unsure', 0)} 条不计）")
+    if s.get("diagnostics"):
+        lines.append("精排诊断（CLI / 请求模型 / 回报模型 / 结果）")
+        for label, count in sorted(s["diagnostics"].items()):
+            lines.append(f"  {label} × {count}")
     deg = s.get("degraded_dist") or {}
     if deg:
         lines.append(f"降级码分布：{dict(sorted(deg.items()))}")
@@ -1913,6 +1924,7 @@ def main() -> int:
     # 交给 argparse 在解析阶段直接报错退出，比任何执行期优先级都安全。
     action = ap.add_mutually_exclusive_group()
     action.add_argument("--report", action="store_true")
+    action.add_argument("--replay", metavar="VAULT", help="只读复核 Codex 历史粗排展示，参数为知识库目录")
     action.add_argument("--purge", action="store_true")
     action.add_argument("--review", action="store_true")
     action.add_argument("--review-web", action="store_true",
@@ -1955,6 +1967,17 @@ def main() -> int:
         for runtime in runtimes:
             _metrics.configure_context(runtime)
             yield from load_records(home)
+
+    if args.replay is not None:
+        if selected != "codex":
+            ap.error("--replay 需指定 --runtime codex")
+        from scripts._replay import local_report
+        _metrics.configure_context("codex")
+        try:
+            print(local_report(all_records(), home, args.replay))
+        except (OSError, ValueError):
+            ap.error("无法读取回放所需的指标、盐或索引")
+        return 0
 
     if args.reset_counts:
         n = 0

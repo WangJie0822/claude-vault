@@ -355,7 +355,7 @@ def test_call_cap_never_recovers():
 
 # ── 复核（D1-b） ─────────────────────────────────────────────────────────────
 
-def test_recheck_hits_tag_summary_keywords_or_filename():
+def test_recheck_requires_business_evidence_not_any_single_field():
     ents = {"n/t.md": _e("n/t.md", tags=("gradle",)),
             "n/s.md": _e("n/s.md", summary="讲 gradle 的配置"),
             "n/k.md": _e("n/k.md", keywords=("gradle",)),
@@ -363,8 +363,8 @@ def test_recheck_hits_tag_summary_keywords_or_filename():
             "n/gradle-tips.md": _e("n/gradle-tips.md"),      # 与打分同口径：`-` 是词内字符，不算命中
             "n/none.md": _e("n/none.md", summary="无关内容")}
     kept, dropped = _fine_flow.recheck_supp(list(ents) + ["gone.md"], ents, {"gradle"})
-    assert kept == ["n/t.md", "n/s.md", "n/k.md", "n/gradle 调优.md"]
-    assert dropped == ["n/gradle-tips.md", "n/none.md"]           # gone.md 两边都不进
+    assert kept == ["n/k.md", "n/gradle 调优.md"]
+    assert dropped == ["n/t.md", "n/s.md", "n/gradle-tips.md", "n/none.md"]  # gone.md 两边都不进
 
 
 def test_recheck_with_no_keywords_drops_everything_present():

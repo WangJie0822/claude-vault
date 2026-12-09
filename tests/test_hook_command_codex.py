@@ -53,6 +53,26 @@ def test_declared_command_delivers_original_utf8_input(tmp_path, event, windows)
     assert json.loads(got.stdout[len(b"REACHED:"):]) == payload
 
 
+def test_windows_uses_host_shell_without_nested_powershell():
+    for hooks in HOOKS.values():
+        declared = hooks[0]["hooks"][0]["commandWindows"]
+        assert declared == (ROOT / "hooks/run-codex-hook.ps1").read_text(encoding="utf-8")
+        command = declared.lower()
+        assert "powershell.exe" not in command and "pwsh.exe" not in command
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows 宿主")
+@pytest.mark.parametrize("plugin_root", ["", ".", "relative"])
+def test_no_project_fallback_for_invalid_root(tmp_path, plugin_root):
+    """即使项目根带有同名脚本，缺失或相对的插件根也必须静默跳过。"""
+    _fake_root(tmp_path / plugin_root)
+    command = HOOKS["UserPromptSubmit"][0]["hooks"][0]["commandWindows"]
+    result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command],
+        cwd=tmp_path, env=dict(os.environ, PLUGIN_ROOT=plugin_root, HOME=str(tmp_path), USERPROFILE=str(tmp_path)),
+        input=b"{}", capture_output=True, timeout=20)
+    assert result.returncode == 0 and not result.stdout
+
+
 def test_codex_manifest_overrides_claude_hook_discovery():
     manifest = json.loads((ROOT / ".codex-plugin/plugin.json").read_text(encoding="utf-8"))
     assert manifest["hooks"] == "./hooks/codex-hooks.json"

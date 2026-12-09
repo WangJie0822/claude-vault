@@ -28,6 +28,9 @@ from ._output import sanitize_injected_text
 from ._scorer import Signals, build_tag_df, is_archived, tag_key, topical_score
 from ._signal_collect import collect_signal_j_prompt_keywords, is_system_index_name
 
+# _fine_config 经 _config_loader 验证插件根并配置导入路径之后再导入共享包。
+from context_vault.recall_input import normalize_recall_input
+
 # 只读 transcript 尾部这么多字节（spec §6.3【初值】）；单条 K 轮文本与合计的上限
 TRANSCRIPT_TAIL_BYTES = 2 * 1024 * 1024
 K_ITEM_CHARS = 500
@@ -126,14 +129,20 @@ def _entry_text(obj) -> "str | None":
         text = "\n".join(b["text"] for b in content)
     else:
         return None
-    if not text.strip() or text.lstrip().startswith("<"):
-        return None                          # `<bash-stdout>`、`<task-notification>`、`<command-name>` 等
+    if not text.strip():
+        return None
+    if text.lstrip().startswith("<"):
+        normalized = normalize_recall_input(text)
+        if normalized.no_recall or normalized.query_text == text:
+            return None  # 未知系统封套仍拒收；已知用户传输形态保留raw供身份排重。
     return text
 
 
-def recent_user_prompts(path, k: int, current_prompt: str) -> "tuple[list, str | None]":
+def recent_user_prompts(path, k: int, current_prompt: str, *, current_prompt_id: str = "") -> "tuple[list, str | None]":
     """本会话最近 k 轮用户输入（不含本轮），时间正序；单条截 `K_ITEM_CHARS`、合计 `K_TOTAL_CHARS`
     （从最旧的一端丢）。返回 `(文本列表, 降级码)`：读不到 → `transcript_err`，筛出 0 条 → `transcript_none`。
+    `current_prompt_id` 有值时以宿主 `promptId` 排除当前事件，允许历史原文重复；旧 payload 无该字段时
+    沿用文本全等排重（无法区分同文历史）。排当前在归一化与净化截断之前执行。
     只读文件尾部 `TRANSCRIPT_TAIL_BYTES` 字节；窗口不从文件头开始时第一行一定是半行（可能切在 UTF-8
     多字节中间），整行丢弃。"""
     if not isinstance(k, int) or isinstance(k, bool) or k <= 0:
@@ -161,9 +170,14 @@ def recent_user_prompts(path, k: int, current_prompt: str) -> "tuple[list, str |
         except (ValueError, RecursionError):
             continue                         # 深层嵌套（`[` × 数十万）抛的是 RecursionError，不是 ValueError
         t = _entry_text(obj)
-        if t is None or t.strip() == cur:
+        if t is None:
             continue
-        texts.append(t)
+        # 有宿主事件身份时只排当前条目；旧 payload 无身份继续保留文本排重兼容限制。
+        if (obj.get("promptId") == current_prompt_id if current_prompt_id else t.strip() == cur):
+            continue
+        normalized = normalize_recall_input(t)
+        if not normalized.no_recall:
+            texts.append(normalized.query_text)
     if not texts:
         return [], "transcript_none"
     out: list = []
@@ -191,7 +205,8 @@ def recent_prompts_for_payload(payload, k, current_prompt, *, session_id, claude
     """显式来源不完整时降级；绝不跨宿主寻找另一个 transcript。"""
     if "session_source" not in payload:
         return recent_user_prompts(safe_transcript_path(
-            payload.get("transcript_path"), session_id, claude_dir), k, current_prompt)
+            payload.get("transcript_path"), session_id, claude_dir), k, current_prompt,
+            current_prompt_id=payload.get("current_prompt_id") if isinstance(payload.get("current_prompt_id"), str) else "")
     if type(k) is not int or k <= 0:
         return [], None
     source = payload.get("session_source")
@@ -209,9 +224,11 @@ def recent_prompts_for_payload(payload, k, current_prompt, *, session_id, claude
         return [], "transcript_err"
     out, total = [], 0
     for text in reversed(texts):
-        if text.strip() == (current_prompt or "").strip():
+        # Codex before 已排当前事件；相同原文的合法历史仍须保留。
+        normalized = normalize_recall_input(text)
+        if normalized.no_recall:
             continue
-        clean = clean_text(text, K_ITEM_CHARS)
+        clean = clean_text(normalized.query_text, K_ITEM_CHARS)
         if not clean:
             continue
         remaining = K_TOTAL_CHARS - total

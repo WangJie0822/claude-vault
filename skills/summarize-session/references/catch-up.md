@@ -49,10 +49,10 @@ python3 "$SS/scan_sessions.py" --days $DAYS
 
 对用户选择的每个会话：
 
-1. 调用脚本解析完整对话：
+1. 按 [全文续读与主题覆盖核对](session-coverage.md) 冻结精确会话与截止点，逐页解析完整正文，保持指纹一致，next_offset 为 null 才算读至末尾：
    ```bash
    SS=$(ls -d ~/.claude/plugins/cache/*/*vault/*/skills/summarize-session/scripts 2>/dev/null | sort -V | tail -1)
-   python3 "$SS/scan_sessions.py" --parse --session <uuid>
+   python3 "$SS/scan_sessions.py" --parse --session <uuid> --before "$BEFORE" --max-chars 12000
    ```
 
 2. 分析解析出的对话内容，识别：
@@ -61,7 +61,7 @@ python3 "$SS/scan_sessions.py" --days $DAYS
    - 踩坑记录和最佳实践
    - 用户偏好和规则（如有）
 
-3. **重要约束**：历史会话的上下文是截断的，信息可能不完整。遇到不确定的内容：
+3. **重要约束**：第一页不代表完整历史，必须用 next_offset 续读，并区分来源 completeness 与页面 truncated。逐项列出所有主题的记录/已有/替代/跳过及理由；来源不完整时：
    - 标注"（信息不完整，仅供参考）"
    - 不要编造或推测缺失的细节
    - 优先提取明确可靠的信息
@@ -103,12 +103,12 @@ python3 "$SS/scan_sessions.py" --days $DAYS
 用户确认后：
 
 1. 执行笔记写入和 CLAUDE.md 更新（与正常流程相同）
-2. 标记已处理的会话为"已总结"：
+2. 重建索引并回读笔记后，为每个会话分别核验主题覆盖清单，再标记精确 ID（不用一个清单标多个会话）：
    ```bash
    SS=$(ls -d ~/.claude/plugins/cache/*/*vault/*/skills/summarize-session/scripts 2>/dev/null | sort -V | tail -1)
-   python3 "$SS/scan_sessions.py" --mark <uuid1> <uuid2> ...
+   python3 "$SS/scan_sessions.py" --mark "$SESSION_ID" --coverage-file "$COVERAGE_FILE"
    ```
-3. 重建索引
+3. 确认每次标记的 coverage.status=complete；未完成者不标记
 4. 输出确认报告
 
 ## 参数组合

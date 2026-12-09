@@ -186,7 +186,9 @@ def read_session(ref: SessionRef, *, before: Optional[str] = None) -> SessionRea
         if cutoff is not None and (date is None or date >= cutoff):
             if date is None and obj.get("type") == "response_item":
                 reasons.append("timestamp_missing")
-            continue
+            # Claude 无时间记录先经既有正文过滤，避免工具回显/内部块误报缺页。
+            if ref.host != "claude" or date is not None:
+                continue
         if date is not None:
             times.append(date)
             if first_ts is None:
@@ -240,6 +242,10 @@ def read_session(ref: SessionRef, *, before: Optional[str] = None) -> SessionRea
             for block in p.get("content", []) if isinstance(p.get("content"), list) else []:
                 if isinstance(block, dict) and block.get("type") == "tool_use":
                     unknown_writes = True
+        if cutoff is not None and date is None:
+            if role in ("user", "assistant") and text.strip():
+                reasons.append("timestamp_missing")
+            continue
         if role in ("user", "assistant") and text.strip():
             messages.append({"role": role, "text": text, "timestamp": ts,
                              "eligible_for_recall": eligible})

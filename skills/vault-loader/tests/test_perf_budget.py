@@ -26,6 +26,39 @@ def test_platform_budgets_are_explicit(platform, kind, expected):
     assert choose(kind, platform) == expected
 
 
+@pytest.mark.parametrize("platform,bound", [("win32", 1.0), ("linux", 0.3), ("darwin", 0.3)])
+def test_codex_prompt_budget_is_separate(platform, bound):
+    choose, check = _api()
+    assert choose("codex_prompt", platform) == bound
+    check([bound - 0.001] * 7, "codex_prompt", "codex", platform=platform)
+    with pytest.raises(AssertionError, match="budget="):
+        check([bound] * 7, "codex_prompt", "codex", platform=platform)
+
+
+@pytest.mark.parametrize("platform,bound", [("win32", 1.0), ("linux", 0.5), ("darwin", 0.5)])
+def test_codex_metrics_budget_preserves_other_platforms(platform, bound):
+    choose, check = _api()
+    assert choose("codex_metrics", platform) == bound
+    check([bound - 0.001] * 7, "codex_metrics", "metrics", platform=platform)
+    with pytest.raises(AssertionError, match="budget="):
+        check([bound] * 7, "codex_metrics", "metrics", platform=platform)
+
+
+def test_codex_modes_use_declared_budgets():
+    cases = perf.test_codex_declared_entry_within_budget.pytestmark
+    params = next(mark.args[1] for mark in cases if mark.name == "parametrize")
+    assert dict(params) == {
+        "startup": "startup", "metrics": "codex_metrics", "coarse": "codex_prompt",
+        "panel": "codex_prompt", "fine": "codex_prompt",
+        "fine-large": "codex_prompt", "first": "codex_prompt",
+    }
+    body = ast.parse(inspect.getsource(perf.test_codex_declared_entry_within_budget))
+    checks = [node for node in ast.walk(body) if isinstance(node, ast.Call)
+              and isinstance(node.func, ast.Name) and node.func.id == "_assert_within_budget"]
+    assert len(checks) == 1
+    assert [arg.id for arg in checks[0].args[:2] if isinstance(arg, ast.Name)] == ["samples", "kind"]
+
+
 def test_default_budget_uses_actual_platform():
     choose, _ = _api()
     expected = (0.75, 0.65, 0.75) if sys.platform == "win32" else (0.5, 0.3, 0.5)

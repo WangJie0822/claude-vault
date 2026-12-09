@@ -481,11 +481,12 @@ def test_supp_section_after_fulltext_fence_carries_notice(tmp_home, tmp_vault, t
     自带一份——最后一次出现在 fence 闭合之后、补充小节头之前。"""
     notes = {"笔记/全文.md": {"tags": ["gradle", "构建"], "keywords": ["gradle", "构建"],
                               "summary": "gradle 构建 调优 的完整记录，摘要足够长足够长"},
-             "笔记/调优复盘.md": {"tags": [], "keywords": [],
+             "笔记/gradle 调优复盘.md": {"tags": [], "keywords": [],
                                  "summary": "一份只在文件名里写着主题的记录，摘要足够长足够长"}}
     _setup(tmp_home, tmp_vault, write_frontmatter_cache, extra_notes=notes,
            relevance={"auto_fulltext": True})
-    _seed(turn_seq=1, supp=_supp(1, ["笔记/调优复盘.md"]))
+    # 隔离声明守卫使用满足当前业务锚点契约的补充；不靠单个泛词放行。
+    _seed(turn_seq=1, supp=_supp(1, ["笔记/gradle 调优复盘.md"]))
     out, _ = _run(monkeypatch, tmp_git_repo, "gradle 构建 调优")
     ctx = _ctx(out)
     assert "强命中" in ctx and SUPP_HEADER in ctx and psl.PIN_HEADER not in ctx

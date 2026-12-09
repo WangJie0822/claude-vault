@@ -926,9 +926,9 @@ def test_exclude_note_tags_empty_disables_filter(tmp_home: Path, tmp_vault: Path
 
 def test_use_tag_idf_false_restores_legacy_weight_end_to_end(
         tmp_home: Path, tmp_vault: Path, write_frontmatter_cache) -> None:
-    """止血开关端到端：relevance.use_tag_idf=false 时，只命中泛 tag 的笔记应恢复旧的
-    满权重（topical=4=min_topical_score）过闸候选注入；默认 true 时同一语料因 tag-IDF
-    降权跌破 min_topical_score(4) 被过滤、不注入。二者行为不同——证明 `rel_cfg.get
+    """止血开关端到端：relevance.use_tag_idf=false恢复旧满权重，进入宽候选。
+    严格展示是独立层，孤泛tag不会因此伪装成业务证据；通过真实metrics核验权重。
+    默认true时同一语料因tag-IDF降权跌破min_topical_score(4)。证明 `rel_cfg.get
     ("use_tag_idf")` 这条配置读取路径真的被走到、真的到达 build_tag_df 的调用/跳过分支
     （而非只在 _scorer 函数级验证过默认参数，如 test_tag_idf.py::
     test_tag_df_none_preserves_legacy_behavior 那样）。
@@ -942,19 +942,35 @@ def test_use_tag_idf_false_restores_legacy_weight_end_to_end(
         }
     write_frontmatter_cache(entries)
 
+    def enable_metrics():
+        path = tmp_home / ".claude/skills/vault-loader/config.json"
+        config = json.loads(path.read_text(encoding="utf-8"))
+        config["metrics"] = {"enabled": True}
+        path.write_text(json.dumps(config), encoding="utf-8")
+
+    def last_record():
+        records = [json.loads(line) for p in tmp_home.rglob("*.jsonl")
+                   for line in p.read_text(encoding="utf-8").splitlines() if line]
+        assert records, "真实入口应写下决策面记录"
+        return records[-1]
+
     # tag-IDF 开启（默认）：df=100/n_docs=100 泛 tag 被降权，topical<min_topical_score(4)
     # → 全被过滤 → 静默（关 fallback_hint 排除兜底提示对 stdout 的干扰）
     _write_cfg(tmp_home, tmp_vault, relevance={"fallback_hint": False})
+    enable_metrics()
     r_on = _run(NEUTRAL_CWD, "broad zzzqqq")
     assert r_on.stdout.strip() == "", f"tag-IDF 开启时应被过滤为静默，实际：{r_on.stdout}"
+    assert last_record()["n_admitted"] == 0
 
-    # tag-IDF 关闭：factor 恢复 1.0，topical=4=min_topical_score → 过闸、正常注入候选清单
+    # tag-IDF关闭恢复宽候选满权重；不绕过独立的严格展示层。
     _write_cfg(tmp_home, tmp_vault, relevance={"fallback_hint": False, "use_tag_idf": False})
+    enable_metrics()
     r_off = _run(NEUTRAL_CWD, "broad zzzqqq")
-    d = _parse(r_off)
-    assert d is not None, f"tag-IDF 关闭后应恢复满权重过闸注入，实际无输出（stderr={r_off.stderr}）"
-    ac = d["hookSpecificOutput"]["additionalContext"]
-    assert any(f"「broad{i}」" in ac for i in range(100)), ac
+    assert r_off.returncode == 0, r_off.stderr
+    record = last_record()
+    assert record["n_admitted"] == 100
+    assert record["admitted"] and all(e["topical"] == 4.0 for e in record["admitted"])
+    assert record["shown"] == []
 
 
 def test_fallback_cooldown_suppresses_second_hint(tmp_home: Path, tmp_vault: Path,

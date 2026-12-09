@@ -58,11 +58,13 @@ stdout 统一输出 JSON：
 
 ## 并发安全
 
-- **CLI 路径**：Obsidian 主进程单线程串行处理，天然安全
-- **降级路径**：调用方负责 Read → Edit 模式（参见 SKILL.md「并发安全」段）
+- 笔记正文先写到 Vault 外的 UTF-8 草稿，调用 `create --path <相对路径> --content-file <草稿路径>` 或 `append --path <相对路径> --content-file <草稿路径>`。旧 `--content` 参数继续兼容，两者只能传一个。
+- 封装层负责 CLI 与文件 I/O 的选择。调用方检查退出码和 `ok` 后，使用封装层 `read` 核对正文。
 
 ## 常见问题
 
 1. **pgrep 在 macOS 无输出**：确认 Obsidian.app 进程名为 `Obsidian`（shell: `pgrep -lx Obsidian`）
 2. **`command -v obsidian` 找不到**：检查 `~/.zprofile` 是否含 `export PATH=...Obsidian.app/Contents/MacOS`；GUI 内 Settings → General → Command line interface 需点击 Register CLI
-3. **多窗口并发**：CLI 路径天然安全；fallback 路径下工作日志/笔记追加冲突时 Edit 匹配失败，调用方重试
+3. **写入结果不明**：先通过封装层回读，核对是否已经写入。追加结果未查明时暂停，避免重复写入。
+
+追加命令已发出后若 CLI 超时，封装层返回失败，等待回读判定结果。

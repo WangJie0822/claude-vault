@@ -115,6 +115,37 @@ def test_codex_declared_command_runs_real_recall_without_live_plaintext(env, eve
         assert any(r.get("runtime") == "codex" for r in records)
 
 
+def test_codex_compact_project_and_replay(env):
+    """实际声明入口生成指标，再交给离线命令消费。"""
+    vault = env["vault"]
+    for folder in ("项目笔记/project", "other"):
+        directory = vault / folder
+        directory.mkdir(parents=True)
+        (directory / "quartz.md").write_text(
+            "---\ntags: [hook, quartz]\nkeywords: [quartz]\nsummary: quartz " + "长" * 160 + "\n---\n", encoding="utf8")
+    subprocess.run([sys.executable, str(ROOT / "skills/summarize-session/scripts/rebuild_index.py"),
+                    "--vault", str(vault)], check=True, timeout=60, capture_output=True)
+    prompt = "quartz 查询方案"
+    payload = _payload(env, prompt=prompt)
+    with Path(payload["transcript_path"]).open("a", encoding="utf8") as stream:
+        for event in [
+            {"type": "event_msg", "payload": {"type": "task_started", "turn_id": payload["turn_id"]}},
+            {"type": "response_item", "payload": {"type": "message", "role": "user",
+                "content": [{"type": "input_text", "text": prompt}]}}
+        ]:
+            stream.write(json.dumps(event) + "\n")
+    result, error = _run(env, prompt=prompt)
+    assert "hookSpecificOutput" in result, (result, error)
+    text = result["hookSpecificOutput"]["additionalContext"]
+    assert "长" * 73 + "…" in text and "长" * 74 not in text, error
+    assert text.index(str(vault / "项目笔记/project/quartz.md")) < text.index(str(vault / "other/quartz.md"))
+    result = subprocess.run([sys.executable, str(ROOT / "skills/vault-loader/scripts/analyze_metrics.py"),
+        "--runtime", "codex", "--replay", str(vault)], capture_output=True, timeout=60, check=True)
+    report = json.loads(result.stdout)
+    assert report["verified"] == 1 and report["shown"] == 2, report
+    assert "quartz" not in str(report)
+
+
 def test_control_is_queued_until_next_winning_hook_and_duplicate_preserves_it(env):
     cap = _attach(env)
     _run(env, turn="first")

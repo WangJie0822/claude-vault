@@ -172,7 +172,7 @@ def _get_git_toplevel(cwd: Path) -> Path | None:
 
 def build_injection_text_ss(cwd, git_top, target_tags, project_notes,
                             top_worklogs, recent_commits, recent_worklog_days,
-                            vault_path=None, short_chars: int = 20):
+                            vault_path=None, short_chars: int = 20, compact=False):
     """组装 SessionStart 注入正文（= 今日非-dry-run stdout 正文，不含尾 \\n）。
 
     项目笔记行走统一格式（spec 2026-10-13 §8.1：标题 + 摘要 + 插件生成的绝对路径），小节头后加
@@ -195,7 +195,7 @@ def build_injection_text_ss(cwd, git_top, target_tags, project_notes,
             updated_clean = (sanitize_injected_text(e.updated, keep_newlines=False).replace("‖", "|")
                              if e.updated else "")
             annot = f"（更新于 {updated_clean}）" if updated_clean else ""
-            lines.append(note_line(e.path, e, vp, short_chars=short_chars, annot=annot))
+            lines.append(note_line(e.path, e, vp, short_chars=short_chars, annot=annot, compact=compact))
         lines.append("")
     if top_worklogs:
         lines.append(f"## 近 {recent_worklog_days} 天工作日志")
@@ -639,6 +639,7 @@ def _main_impl(hook_input=None, *, adapter=None) -> int:
         top_worklogs, recent_commits, ss_cfg["recent_worklog_days"],
         vault_path=vault_path,
         short_chars=config.get("relevance", {}).get("short_summary_chars", 20),
+        compact=adapter is not None,
     )
     summary = (build_summary_ss(project_notes, top_worklogs, recent_commits,
                                 project_paths, target_tags, injection_text, display_cfg)

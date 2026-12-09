@@ -912,7 +912,7 @@ _ANNOTATE_ALLOWED = frozenset({"inj_chars", "shown", "pinned_injected",
                                "n_supp_delivered", "n_supp_late_delivered", "bytes_sent",
                                "n_fine_done", "n_fine_fail", "llm_none", "n_echo_mismatch", "n_catalog",
                                "n_catalog_dropped", "n_summary_layer", "vault_reads", "n_vault_reads",
-                               "n_vault_reads_injected", "degraded", "fmt"})
+                               "n_vault_reads_injected", "degraded", "fmt", "fine_diagnostics"})
 
 # 闸门早退的极简记录只有这五个键（`prompt_submit_load._stage_gate_record`，守卫用集合相等钉住）。
 # 它放不下补充计数，所以指代型 / 关键词不足的闸门轮不认领精排补充（`_fine_flow.release_supp_claim`）：

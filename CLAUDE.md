@@ -77,9 +77,10 @@ Read 到匹配文件时 rules 会自动注入；上下文里已出现该 rules �
 - 会话主题词按项目根隔离（`_repo_root` 纯 stat，判「像不像 git 仓库」，不解析 `.git` 文件里的路径），与注入去重分属两个文件，`state_path_for_cwd` 勿对齐成项目根；大小保证在 `TOPIC_TRIM_BYTES` 字节裁剪（守卫用宽字符，`_encoded_size` 连行尾对齐写端）；不做全局单文件或按 session_id 存，不做读不到就回退旧位置；ts 只经 `_valid_ts` 判有效，淘汰不动本会话。
 - `lease_lock` 在 Windows 上遇 delete-pending 抛的 `PermissionError` 要重试，POSIX 上原样抛出；2s 租约在极端争用下仍可能 `TimeoutError`（未处理）。
 - session pin：点名上限写读两侧共用单点 `_topic.effective_pin_max`；对账标记只在 metrics flush 成功后、且只在 admitted 非空的轮次翻；`_KIND_HIT` / `_KIND_BUCKET` 必须全覆盖 `KINDS`，别写 `else` 或 `not in (...)` 排除法；索引排除判据单点 `is_system_index_name`。
-- slash 跳过闸门必须在信号 J 之前；命令名解析与剥离共用「到第一个空白为止」的切分口径；`<command-name>` 包裹形态用 `match` 锚定开头，不用 `search`；名单的类型归一不能省（配成字符串会逐字符迭代）；只对 UPS 收到 `/cmd` 原文的命令生效。
+- slash 跳过闸门必须在信号 J 之前；命令名解析与剥离共用「到第一个空白为止」的切分口径；`<command-name>` 包裹形态用 `match` 锚定开头，不用 `search`；名单的类型归一不能省（配成字符串会逐字符迭代）；同时识别明确的Markdown调用名，未知展开正文不猜命令。
 - 停用逃生阀有四种：环境变量、文件、config、项目 CLAUDE.md 注释。
 - 配置表是机器契约：`skills/vault-loader/SKILL.md` 锚点内，每个 `DEFAULT_CONFIG` 叶子键必须有一行表格；锚点缺失时守卫抛错，不回落全文；废弃键走显式豁免清单 `_EXEMPT`。
+- 宽候选、实际展示、自动补充使用各自判据，原文身份不改；改`_recall_evidence.py`前分次Read `.claude/rules/vault-loader.md`与`.claude/rules/fine-rank.md`，不要把宽录取数当展示数。
 - 改 `_signal_collect.py`、`_scorer.py`、`_decision.py`、`_state.py`、`_topic.py`、`_candidate_pool.py`、`context_vault/atomic.py`、配置项或配置表前先 Read `.claude/rules/vault-loader.md`；pin 与 slash 的接线在 `prompt_submit_load.py`，读它时自动加载的是 hooks-runtime 与 metrics，改那部分也要先 Read 本组正文。
 
 ### 精排（逐轮补充）

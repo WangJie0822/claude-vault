@@ -17,6 +17,7 @@ from scripts._config_loader import DEFAULT_CONFIG
 from scripts._decision import Decision, EntryDecision, StateView, decide_injection
 from scripts._scorer import Signals
 from scripts._signal_collect import collect_signal_j_prompt_keywords
+from scripts._recall_evidence import select_display_candidates
 from tests.fixtures.gold_corpus import NEGATIVE_QUERIES, build_gold_corpus
 
 # 实测（2026-08-03，fix round 1，见 task-4-report.md）：D1~D4 干扰语料的措辞不含
@@ -34,7 +35,24 @@ from tests.fixtures.gold_corpus import NEGATIVE_QUERIES, build_gold_corpus
 # 真实观测值，非留余量的估计数）；判定余量改由 test_guard_kills_admit_all_mutant
 # 的绝对下限覆盖（I1：max(baseline*3, 50)），不在本常量里预留虚假余量——虚假余量
 # 会让「闸门轻微退化但仍 <=N」的真实回归被基线掩盖。
+# 以下旧基线/压力下界统计的是宽录取，不再等同实际注入；保留宽池压力不会阻止新展示层降噪。
+# 实际展示另由test_negative_queries_do_not_fill_display_from_generic_candidates守卫，勿把下界套到shown。
 FALSE_INJECTION_BASELINE = 26
+
+
+def test_negative_queries_do_not_fill_display_from_generic_candidates():
+    """宽候选保留压力，但实际展示不得沿用“录取即注入”的旧口径。"""
+    corpus, _queries = build_gold_corpus()
+    entries = {e.path: e for e in corpus}
+    wrong = {}
+    for query in NEGATIVE_QUERIES:
+        words = collect_signal_j_prompt_keywords(query, max_keywords=30)
+        decision = decide_injection(entries, Signals(prompt_keywords=words),
+                                    DEFAULT_CONFIG["scoring"], DEFAULT_CONFIG, StateView())
+        shown = select_display_candidates(decision.admitted, entries, query, words)
+        if shown:
+            wrong[query] = [item.path for item in shown]
+    assert wrong == {}, wrong
 
 # ---- 下界与结构守卫（fix 批 C / T1）----
 # 单边上界是**可被无声掏空的守卫**：实测把 gold_corpus.py 的 D5 干扰组整组移除

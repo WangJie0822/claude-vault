@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
 import re
@@ -248,6 +249,11 @@ class ObsidianCLI:
                 )
             except subprocess.TimeoutExpired:
                 return {"ok": False, "reason": "cli-timeout"}
+            except OSError as exc:
+                if exc.errno != errno.E2BIG:
+                    raise
+                # 子进程未启动，可以安全降级到文件 I/O。
+                return {"ok": False, "reason": "cli-args-too-large"}
 
         if cp.returncode != 0:
             return {
@@ -367,6 +373,9 @@ class ObsidianCLI:
             r = self._cli(args)
             if r["ok"]:
                 return {"ok": True, "used": "cli", "data": {"path": path}}
+            if r.get("reason") == "cli-timeout":
+                # 转发请求可能已落盘。超时不能用文件 I/O 重放非幂等追加。
+                return {"ok": False, "used": "cli", "reason": "cli-timeout"}
             return self._fallback_append(path, content, reason=r.get("reason", "cli-error"))
         return self._fallback_append(path, content, reason=ready["reason"])
 
@@ -564,13 +573,12 @@ def _build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("read")
     sp.add_argument("--path", required=True)
 
-    sp = sub.add_parser("create")
-    sp.add_argument("--path", required=True)
-    sp.add_argument("--content", required=True)
-
-    sp = sub.add_parser("append")
-    sp.add_argument("--path", required=True)
-    sp.add_argument("--content", required=True)
+    for op in ("create", "append"):
+        sp = sub.add_parser(op)
+        sp.add_argument("--path", required=True)
+        body = sp.add_mutually_exclusive_group(required=True)
+        body.add_argument("--content")
+        body.add_argument("--content-file", type=Path, help="从 UTF-8 草稿文件读取正文")
 
     sp = sub.add_parser("properties")
     sp.add_argument("--path", required=True)
@@ -598,7 +606,13 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> None:
-    args = _build_parser().parse_args()
+    parser = _build_parser()
+    args = parser.parse_args()
+    if args.op in ("create", "append") and args.content_file is not None:
+        try:
+            args.content = args.content_file.read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeError):
+            parser.error("cannot read UTF-8 draft: " + str(args.content_file))
     cli = ObsidianCLI(args.vault, timeout=args.timeout,
                       enabled=True if args.enable_cli else None)
 

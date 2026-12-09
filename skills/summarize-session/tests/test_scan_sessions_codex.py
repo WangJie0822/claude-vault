@@ -38,7 +38,8 @@ def test_codex_parse_and_timerange_share_exact_thread(tmp_path):
     p = _run(tmp_path, "--parse", "--session", "thread-a")
     assert p.returncode == 0, p.stderr
     item = json.loads(p.stdout)["sessions"][0]
-    assert item["conversation"] == [{"role": "user", "text": "整理会话设计与验证结果"}]
+    assert item["conversation"] == [{"role": "user", "text": "整理会话设计与验证结果",
+                                      "message_index": 0, "message_offset": 0, "message_chars": 11}]
     assert item["completeness"] == "complete"
     p = _run(tmp_path, "--timerange", str(tmp_path / "project"))
     assert p.returncode == 0, p.stderr

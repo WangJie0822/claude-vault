@@ -39,6 +39,7 @@ const MAX_PANE_ROWS = 40
 const LLM_TEXT = { off: '未开启（relevance.fine_rank）', idle: '尚未发起（等第一个有召回的提问）',
   unavailable: '无法发起', pending: '提炼中', ok: '已完成', failed: '失败' }
 const FAIL_TEXT = { no_codex: '找不到 codex 命令', isolation_failed: 'Codex 隔离检查失败', no_claude: '找不到 claude 命令', spawn_error: '拉起子进程失败', timeout: '超时',
+  network: '网络异常', server: '服务端异常', auth: '认证或权限异常', model_unavailable: '模型不可用', rate_limit: '请求受限',
   exit_nonzero: '退出码非 0', lost: '结果丢失', error: '出错', dry_run: 'dry_run 下不发起提炼',
   bad_model: '模型名不合法，已回落 haiku' }
 // 白名单从文案表派生：只往一边加值时，另一边不会悄悄显示 undefined

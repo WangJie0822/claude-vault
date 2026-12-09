@@ -322,18 +322,27 @@ def extract_slash_command_name(prompt: str) -> str:
     同步改，否则会漂移成「命令名被剥掉分词了、却没被跳过名单认出来」。
     `tests/test_slash_skip.py::test_parse_parity_with_strip_slash_command` 钉住这条。
 
-    **两种形态都认**，取舍有实测依据（2026-09-16，本机 metrics 加盐 hash 与 transcript
+    先归一化完整已知browser与Markdown调用；未知展开正文不猜。以下是原始两种命令
+    形态的历史依据（2026-09-16，本机 metrics 加盐 hash 与 transcript
     对拍 335 个 slash 命令轮）：形态 A（`/cmd args` 原文）命中 47，形态 B
     （`<command-name>` 包裹）命中 **0** —— 即当前 harness 走的是形态 A。保留形态 B
     是因为失败方向不对称：harness 哪天改成包裹形态，只认 A 的判据会恒返回空串、
     整个跳过名单静默失效（且与「用户没配这条」在现象上完全一致）；而多认一种形态
     的代价只是一条正则。
 
-    ⚠️ 两种形态都覆盖不了「UPS 收到的根本不是命令文本」那一类 —— 同批实测中
+    当时原输入层覆盖不了「UPS 收到的根本不是命令文本」那一类 —— 同批实测中
     `/context-vault:summarize-session` 等命令所在的 83 个 session 在 metrics 里**都有**
     UPS 记录、gate 为空、确实注入了，但其 prompt_h 对不上任何命令形态。那类命令
-    加进名单也拦不住，属已知边界，见 SKILL.md。
+    加进名单拦不住。新层支持已知调用包装；缺明确调用名仍不猜，见 SKILL.md。
     """
+    try:
+        from context_vault.recall_input import normalize_recall_input
+        recalled = normalize_recall_input(prompt)
+        if recalled.invocation:
+            return recalled.invocation[:_MAX_COMMAND_NAME_CHARS]
+        prompt = recalled.query_text
+    except Exception:
+        pass  # 未知/legacy形态仍按原有斜杠契约解析。
     stripped = prompt.lstrip()
     if stripped.startswith("/"):
         m = re.search(r"\s", stripped)
@@ -413,6 +422,7 @@ def collect_signal_j_prompt_keywords(
     en_subtoken_min: int = 4,
     split_cjk_bigram: bool = True,
     max_keywords: int | None = None,
+    extra_identifiers=(),
 ) -> set[str]:
     """从用户 prompt 提取关键词（单趟位置扫描 → 真文档序）。
     - strip_slash_command：剥首个 slash 命令名 token（默认 True）
@@ -444,6 +454,13 @@ def collect_signal_j_prompt_keywords(
     for m in cn_re.finditer(truncated):
         run = m.group(0)
         events.append((m.start(), _split_cjk_bigrams(run) if split_cjk_bigram else [run]))
+    # 仅接收调用方用当前语料证实的完整短标识，仍共用文档序与max_keywords预算。
+    for word in extra_identifiers or ():
+        if not isinstance(word, str) or not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_-]{1,2}", word):
+            continue
+        pattern = re.compile(r"(?<![a-z0-9_-])" + re.escape(word) + r"(?![a-z0-9_-])", re.I)
+        for m in pattern.finditer(truncated):
+            events.append((m.start(), [word.lower()]))
     events.sort(key=lambda x: x[0])
 
     ordered: list[str] = []

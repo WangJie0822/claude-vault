@@ -20,8 +20,11 @@ import subprocess
 import sys
 import argparse
 import time
+import stat
 from datetime import datetime
 from pathlib import Path
+
+from _session_coverage import page_messages, check_coverage
 
 # 脚本按自身位置定位共享库；独立复制的旧 Claude 脚本保留原解析退路。
 _ROOT = Path(__file__).resolve().parents[3]
@@ -226,7 +229,7 @@ def find_session_files(claude_dir: str, days: int, project_filter: str = None) -
 def extract_text(content) -> str:
     """从消息 content 中提取纯文本。"""
     if isinstance(content, str):
-        return content.strip()
+        return content
     if isinstance(content, list):
         texts = []
         for item in content:
@@ -239,7 +242,7 @@ def extract_text(content) -> str:
                 if text.strip().startswith("<command-message>"):
                     continue
                 texts.append(text)
-        return "\n".join(texts).strip()
+        return "\n".join(texts)
     return ""
 
 
@@ -446,7 +449,7 @@ def _aggregate_touched_repos(touched_files: list) -> dict:
     return repo_map
 
 
-def _legacy_parse_session(file_path: str, max_chars: int = 4000) -> dict:
+def _legacy_parse_session(file_path: str, max_chars: int = 4000, *, offset=0) -> dict:
     """解析会话 JSONL 文件，提取对话内容。
 
     返回:
@@ -496,31 +499,24 @@ def _legacy_parse_session(file_path: str, max_chars: int = 4000) -> dict:
 
                 if role == "user":
                     text = extract_text(content)
-                    if text and len(text) > 3:
-                        messages.append({"role": "user", "text": text[:800]})
+                    if text and text.strip():
+                        messages.append({"role": "user", "text": text})
                 elif role == "assistant":
                     text = extract_text(content)
-                    if text and len(text) > 3:
-                        messages.append({"role": "assistant", "text": text[:800]})
+                    if text and text.strip():
+                        messages.append({"role": "assistant", "text": text})
     except IOError as e:
         return {"error": str(e), "messages": [], "total_messages": 0, "cwd": cwd}
 
-    # 截断到 max_chars 以内
-    total_chars = 0
-    truncated = []
-    for msg in messages:
-        if total_chars + len(msg["text"]) > max_chars:
-            remaining = max_chars - total_chars
-            if remaining > 50:
-                truncated.append({"role": msg["role"], "text": msg["text"][:remaining] + "..."})
-            break
-        truncated.append(msg)
-        total_chars += len(msg["text"])
+    fragments, page = page_messages(messages, max_chars, offset)
 
     first_intent = extract_first_user_intent(messages)
 
     return {
-        "messages": truncated,
+        "messages": fragments,
+        "page": page,
+        "completeness": "unknown",
+        "reasons": ["legacy_source_unverified"],
         "total_messages": len(messages),
         "cwd": cwd,
         "first_intent": first_intent,
@@ -530,36 +526,33 @@ def _legacy_parse_session(file_path: str, max_chars: int = 4000) -> dict:
 
 
 def parse_session(file_path: str, max_chars: int = 4000, *, runtime: str = "claude",
-                  ref=None) -> dict:
+                  ref=None, offset=0, before=None, coverage=None) -> dict:
     """共享来源 → 兼容既有 CLI 的 dict，不把内部记录原样交给技能。"""
     if read_session is None and runtime == "claude":
-        return _legacy_parse_session(file_path, max_chars)
+        if before is not None or coverage is not None:
+            raise ValueError("verified session source required for cutoff or coverage")
+        return _legacy_parse_session(file_path, max_chars, offset=offset)
     if ref is None:
         if runtime != "claude":
             raise ValueError("exact session reference is required")
         path = Path(file_path)
         ref = SessionRef("claude", path.stem, path.stem, path, Path("."))
-    result = read_session(ref)
-    messages = [{"role": m["role"], "text": m["text"].strip()[:800]}
-                for m in result.messages if len(m["text"].strip()) > 3]
-    truncated, total = [], 0
-    for message in messages:
-        remaining = max_chars - total
-        if len(message["text"]) > remaining:
-            if remaining > 50:
-                truncated.append({"role": message["role"], "text": message["text"][:remaining] + "..."})
-            break
-        truncated.append(message)
-        total += len(message["text"])
+    result = read_session(ref, before=before)
+    messages = [{"role": m["role"], "text": m["text"]} for m in result.messages]
+    fragments, page = page_messages(messages, max_chars, offset, before)
+    checked = check_coverage(messages, coverage, result.completeness, before) if coverage is not None else None
     date = ""
     try:
         date = datetime.fromisoformat(result.metadata["first_timestamp"].replace("Z", "+00:00")).strftime("%Y-%m-%d %H:%M")
     except (KeyError, ValueError, TypeError, AttributeError):
         pass
-    return {"messages": truncated, "total_messages": len(messages),
+    parsed = {"messages": fragments, "page": page, "total_messages": len(messages),
             "cwd": result.metadata.get("cwd", ""), "first_intent": extract_first_user_intent(messages),
             "date": date, "timerange": result.timerange,
             "completeness": result.completeness, "reasons": result.reasons}
+    if checked is not None:
+        parsed["coverage"] = checked
+    return parsed
 
 
 def get_current_session_id(claude_dir: str, cwd: str) -> str | None:
@@ -639,7 +632,8 @@ def _codex_ref(args, sid, path=None):
 
 
 def _codex_entry(args, ref, *, conversation=False):
-    parsed = parse_session(str(ref.transcript_path), args.max_chars, runtime="codex", ref=ref)
+    parsed = parse_session(str(ref.transcript_path), args.max_chars, runtime="codex", ref=ref,
+                           offset=args.offset, before=args.before, coverage=args.coverage)
     entry = {"session_id": ref.thread_id, "project": ref.cwd.name,
              "date": parsed["date"], "cwd": parsed["cwd"],
              "first_intent": parsed["first_intent"], "total_messages": parsed["total_messages"],
@@ -648,6 +642,9 @@ def _codex_entry(args, ref, *, conversation=False):
              "size_kb": round(ref.transcript_path.stat().st_size / 1024, 1)}
     if conversation:
         entry["conversation"] = parsed["messages"]
+        entry["page"] = parsed["page"]
+        if "coverage" in parsed:
+            entry["coverage"] = parsed["coverage"]
     return entry
 
 
@@ -660,15 +657,20 @@ def _codex_main(args):
             ids = args.mark or [current]
             refs = [_codex_ref(args, sid) for sid in ids]
             for ref in refs:
-                result = read_session(ref)
+                result = read_session(ref, before=args.before)
                 if result.completeness != "complete":
                     raise ValueError("incomplete session: " + ",".join(result.reasons))
+                if args.coverage is not None:
+                    messages = [{"role": m["role"], "text": m["text"]} for m in result.messages]
+                    checked = check_coverage(messages, args.coverage, result.completeness, args.before)
             if not save_manifest(args.manifest, {r.thread_id for r in refs}, "codex"):
                 return 2
             out = {"action": "marked_current" if args.mark_current else "marked",
                    "session_ids": ids, "manifest": args.manifest}
             if args.mark_current:
                 out["session_id"] = refs[0].thread_id
+            if args.coverage is not None:
+                out["coverage"] = checked
         elif args.timerange or args.touched_repos:
             ref = _codex_ref(args, current)
             result = read_session(ref)
@@ -752,7 +754,10 @@ def main():
     parser.add_argument("--session", type=str, nargs="+",
                         help="指定要解析的会话 ID")
     parser.add_argument("--max-chars", type=int, default=4000,
-                        help="每个会话提取的最大字符数")
+                        help="每页正文最大字符数（另有 100 个片段上限）")
+    parser.add_argument("--offset", type=int, default=0, help="精确单会话续读的正文字符偏移")
+    parser.add_argument("--before", help="冻结读取范围：仅取此 ISO 时间之前的消息")
+    parser.add_argument("--coverage-file", help="核验结构覆盖清单；与 --mark 同用时先核验再标记")
     parser.add_argument("--min-size", type=int, default=5,
                         help="最小文件大小（KB），过滤掉过短的会话")
     parser.add_argument("--mark", type=str, nargs="+",
@@ -767,6 +772,38 @@ def main():
                         help="JSON 输出（默认）")
 
     args = parser.parse_args()
+    args.coverage = None
+    if args.max_chars <= 0 or args.offset < 0:
+        parser.error("max-chars must be positive and offset nonnegative")
+    if args.coverage_file is not None:
+        try:
+            path = Path(args.coverage_file)
+            if not stat.S_ISREG(path.stat().st_mode):
+                raise ValueError("coverage must be a regular file")
+            with path.open("rb") as stream:
+                raw = stream.read(2 * 1024 * 1024 + 1)
+            if len(raw) > 2 * 1024 * 1024:
+                raise ValueError("coverage file too large")
+            args.coverage = json.loads(raw.decode("utf-8"))
+            if not isinstance(args.coverage, dict):
+                raise ValueError("coverage must be an object")
+            cutoff = args.coverage.get("before")
+            if cutoff is not None and (not isinstance(cutoff, str) or not cutoff):
+                raise ValueError("invalid coverage cutoff")
+            if args.before is not None and args.before != cutoff:
+                raise ValueError("coverage cutoff mismatch")
+            args.before = cutoff
+        except (OSError, ValueError, UnicodeError, RecursionError) as exc:
+            parser.error(str(exc))
+    if args.offset or args.before is not None or args.coverage_file:
+        selected = args.mark if args.mark else args.session
+        if not selected or len(selected) != 1 or args.timerange or args.touched_repos or args.mark_current:
+            parser.error("offset/cutoff/coverage require one explicit session or mark ID")
+        if args.offset and args.mark:
+            parser.error("offset is only valid when reading a session")
+        if args.coverage is not None and (args.coverage.get("runtime") != args.runtime
+                                         or args.coverage.get("session_id") != selected[0]):
+            parser.error("coverage session identity mismatch")
 
     if args.runtime == "codex":
         raise SystemExit(_codex_main(args))
@@ -785,14 +822,28 @@ def main():
 
     # 标记模式
     if args.mark:
+        checked = None
+        if args.coverage is not None:
+            candidates = [s for s in find_session_files(args.claude_dir, 365)
+                          if s["session_id"] == args.mark[0]]
+            if len(candidates) != 1:
+                parser.error("coverage requires one verified session source")
+            try:
+                checked = parse_session(candidates[0]["file_path"], 1, before=args.before,
+                                        coverage=args.coverage)["coverage"]
+            except ValueError as exc:
+                parser.error(str(exc))
         ok = save_manifest(args.manifest, set(args.mark), args.runtime)
         if not ok:
             sys.exit(2)
-        print(json.dumps({
+        marked = {
             "action": "marked",
             "session_ids": args.mark,
             "manifest": args.manifest,
-        }, ensure_ascii=False, indent=2))
+        }
+        if checked is not None:
+            marked["coverage"] = checked
+        print(json.dumps(marked, ensure_ascii=False, indent=2))
         return
 
     if args.mark_current:
@@ -889,7 +940,8 @@ def main():
         for sid in args.session:
             if sid in session_map:
                 s = session_map[sid]
-                parsed = parser_fn(s["file_path"], args.max_chars)
+                parsed = parser_fn(s["file_path"], args.max_chars, offset=args.offset,
+                                   before=args.before, coverage=args.coverage)
                 results.append({
                     "session_id": sid,
                     "project": format_project_name(s["project"]),
@@ -899,6 +951,10 @@ def main():
                     "total_messages": parsed["total_messages"],
                     "conversation": parsed["messages"],
                     "timerange": parsed.get("timerange"),
+                    "page": parsed["page"],
+                    "completeness": parsed["completeness"],
+                    "reasons": parsed["reasons"],
+                    **({"coverage": parsed["coverage"]} if "coverage" in parsed else {}),
                 })
             else:
                 results.append({"session_id": sid, "error": "未找到"})
@@ -937,6 +993,9 @@ def main():
                 "total_messages": parsed["total_messages"],
                 "conversation": parsed["messages"],
                 "timerange": parsed.get("timerange"),
+                "page": parsed["page"],
+                "completeness": parsed["completeness"],
+                "reasons": parsed["reasons"],
             })
         else:
             # 快速模式：只读取前几行获取主题

@@ -100,14 +100,14 @@ _KEEP = object()
 
 # topics entry 的提炼状态（spec 2026-10-12 §3.2）。白名单：读端遇到集合外的值一律归 failed / error。
 TOPIC_STATES = ("pending", "ok", "failed")
-TOPIC_FAILS = ("no_claude", "no_codex", "isolation_failed", "timeout", "exit_nonzero", "error")
+TOPIC_FAILS = ("network", "server", "auth", "model_unavailable", "rate_limit", "no_claude", "no_codex", "isolation_failed", "timeout", "exit_nonzero", "error")
 # 本轮 spawn 结果里表示「发起不了」的两种（describe 据此显示 unavailable，节点 1 T7）
 _UNAVAILABLE = ("no_claude", "no_codex", "spawn_error")
 # describe_session_topic 输出的 state / fail 全集，即快照 `llm` 的值域；mod 侧 LLM_TEXT / FAIL_TEXT
 # 的键必须与它逐一相同（`test_session_ops_snapshot.py` 的 parity 用例）。保持元组：取值来自可篡改
 # 的 JSON，`x in 元组` 遇到 list / dict 只返回 False，frozenset 会抛 TypeError。
 LLM_STATES = ("off", "idle", "unavailable", "pending", "ok", "failed")
-LLM_FAILS = ("no_claude", "no_codex", "isolation_failed", "spawn_error", "timeout", "exit_nonzero", "lost", "error", "dry_run", "bad_model")
+LLM_FAILS = TOPIC_FAILS + ("spawn_error", "lost", "dry_run", "bad_model")
 
 # topics entry 的 ts 允许比本机时钟超前多少秒（时钟回拨的余量）。超前更多的视为无效：伪造的
 # 未来 ts 否则永不过期，且会在条数淘汰时把刚写入的会话挤出去（full-review S-3）。
@@ -860,6 +860,8 @@ def parse_words(raw) -> list:
 
 
 _LAST_FAIL: "str | None" = None
+# 每个精排子进程仅执行一次调用，按轮清空诊断。
+_CODEX_DIAGNOSTICS = {}
 
 
 # Job Object 建不成时的兜底：按绝对路径调用系统 taskkill，不按 PATH 查找
@@ -1047,7 +1049,7 @@ def _call_model(prompt_text: str) -> str | None:
     global _LAST_FAIL
     if _BACKEND == "codex":
         backend = _codex_backend()
-        result = backend.call_codex(prompt_text, selection=_MODEL_SELECTION, timeout=_TIMEOUT,
+        result = backend.call_codex(prompt_text, selection=_MODEL_SELECTION, timeout=_TIMEOUT, diagnostics=_CODEX_DIAGNOSTICS,
             runner=lambda argv, *, input, timeout, env, cwd: _run_tree_capped(argv, input, timeout, env, cwd))
         _LAST_FAIL = backend.LAST_FAIL
         return result
@@ -1101,7 +1103,7 @@ def _num_or(v, default):
 
 def build_fine_payload(mode: str, *, prompt: str, config: dict, gen_id: str, src_seq: int,
                        slot: "str | None", transcript_path: str, injected, excluded, prev_words,
-                       extra_paths) -> dict:
+                       extra_paths, query_text: "str | None" = None, current_prompt_id: str = "") -> dict:
     """父进程交给 `spawn_fine` 的 stdin 内容（spec §6.3）：有效配置子集 + 本会话的 path 与词表。
     不放 K 轮文本与目录——那些在子进程里构造，用完即弃（F16）。`slot` 是父进程抢到的机器槽位文件名，
     子进程结束时据此释放。"""
@@ -1147,6 +1149,10 @@ def build_fine_payload(mode: str, *, prompt: str, config: dict, gen_id: str, src
         "prev_words": _strs(prev_words, MAX_TOPIC_WORDS),
         "extra_paths": _strs(extra_paths, 20),
     }
+    if isinstance(query_text, str):
+        result["query_text"] = query_text
+    if isinstance(current_prompt_id, str) and current_prompt_id:
+        result["current_prompt_id"] = current_prompt_id
     if getattr(config, "host", None) == "codex":
         from dataclasses import asdict
         selection = getattr(config, "model_selection", None)
@@ -1265,6 +1271,7 @@ def _record_result(session_id: str, *, mode: str, src_seq: int, gen_id: str, ok:
     now = time.time()
 
     def mutate(st):
+        st.network_streak = st.network_streak + 1 if not ok and fail == "network" else 0
         if ok:
             st.fail_streak = 0
             st.last_fail = None
@@ -1286,7 +1293,7 @@ def _record_result(session_id: str, *, mode: str, src_seq: int, gen_id: str, ok:
         # 外发字节只写进 stats_q，由父进程并账进 bytes_sent（单一写者，避免双计）；父进程的外发上限门禁
         # 须把尚未并账的 stats_q 字节一并算进去（UPS 编排接线时实现）
         st.stats_q = (list(st.stats_q or [])
-                      + [{k: stats.get(k) for k in _fine_state.STATS_KEYS}])[-_fine_state.STATS_Q_MAX:]
+                      + [{k: stats[k] for k in _fine_state.STATS_KEYS if k in stats}])[-_fine_state.STATS_Q_MAX:]
         return st
 
     if session_id:
@@ -1351,6 +1358,10 @@ def _child_main(cwd: Path, session_id: str, payload: dict, gen_id: "str | None",
         return
     cfg = payload.get("cfg") if isinstance(payload.get("cfg"), dict) else {}
     prompt = payload.get("prompt") if isinstance(payload.get("prompt"), str) else ""
+    from context_vault.recall_input import normalize_recall_input
+    query = payload.get("query_text")
+    if not isinstance(query, str):
+        query = normalize_recall_input(prompt).query_text
     _BACKEND = cfg.get("backend", "claude")
     if _BACKEND == "codex":
         selection = cfg.get("model_selection")
@@ -1389,7 +1400,7 @@ def _child_main(cwd: Path, session_id: str, payload: dict, gen_id: "str | None",
     work = recent_work_titles(worklog_files(Path(vault), safe_int(cfg.get("recent_worklog_days", 7), 7)),
                               main_repo_basename(root), safe_int(cfg.get("max_recent_worklogs", 3), 3))
     injected = _strs(payload.get("injected"), _fine_state.MAX_INJECTED)
-    words = wide_recall_words([prompt, *k_texts, *_strs(payload.get("prev_words"), MAX_TOPIC_WORDS), *work],
+    words = wide_recall_words([query, *k_texts, *_strs(payload.get("prev_words"), MAX_TOPIC_WORDS), *work],
                               cfg.get("jcfg") if isinstance(cfg.get("jcfg"), dict) else {})
     exclude = exclusion_set(entries, exclude_note_tags=_strs(cfg.get("exclude_note_tags"), 50),
                             fine_exclude_tags=validate_value("fine_exclude_tags", cfg.get("fine_exclude_tags"))[1],
@@ -1407,10 +1418,13 @@ def _child_main(cwd: Path, session_id: str, payload: dict, gen_id: "str | None",
         stats["none"] = True
         _done(True, apply=apply_empty)
         return
-    text = build_pin_prompt(prompt, fin, pin_max) if mode == "pin" else build_supp_prompt(prompt, fin, supp_max)
+    text = build_pin_prompt(query, fin, pin_max) if mode == "pin" else build_supp_prompt(query, fin, supp_max)
     stats["bytes"] = len(text.encode("utf-8"))
     _LAST_FAIL = None                       # 替身不设它时不能读到上一次的残留
+    _CODEX_DIAGNOSTICS.clear()
     raw = _call_model(text)
+    if _BACKEND == "codex":
+        stats.update(_CODEX_DIAGNOSTICS)
     if raw is None:
         _done(False, _LAST_FAIL if _LAST_FAIL in TOPIC_FAILS else "error")
         return

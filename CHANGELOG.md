@@ -2,6 +2,29 @@
 
 本文件记录 Context Vault（原 claude-vault）的用户可见变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [2.6.1] - 2026-12-09
+
+- `/summarize-session -c` 在会话总结成功后预览可清理的 Git 工作树和本地分支。只处理本会话通过 `git worktree add -b` 创建并已合入的工作树与分支。使用 `-f -c` 可跳过总结计划确认，实际删除仍需单独确认。
+
+## [2.6.0] - 2026-12-07
+
+### 新增
+
+- Codex 精排按 CLI 版本、请求模型、回报模型及错误类别汇总诊断。模型未回报或无法安全展示时显示 `unknown`。
+- 增加本地历史回放命令 `analyze_metrics.py --runtime codex --replay "<知识库根目录>"`，复核原展示条目并统计无法匹配的轮次。
+
+### 调整与修复
+
+- Codex 启动与粗排清单的摘要上限调整为 80 字，保留笔记路径。粗排减少单一流程词触发的展示，同等证据优先本项目。
+- 连续两次 Codex 网络错误后，精排冷却缩短至五分钟。Windows 入口复用宿主 PowerShell，单轮内复用关键词匹配结果。
+- Windows 改用进程句柄检查锁属主是否退出。Claude 面板布局测试适配宿主新增的外层容器。
+
+### 性能预算
+
+Windows Codex 的粗排、面板、指标记录、常规精排、大输入精排和首轮提问共用 1,000 毫秒预算。原来五项提问场景中有四项超过 650 毫秒，最高中位数为 798 毫秒。指标记录复测为 779 毫秒，超过原 750 毫秒。新预算按约 25% 余量取整。启动和 Claude 指标沿用 750 毫秒，Claude 普通提问沿用 650 毫秒。macOS 和 Linux 提问为 300 毫秒，启动与指标为 500 毫秒。
+
+在 `skills/vault-loader` 下运行 `python -m pytest tests/test_perf_budget.py tests/integration/test_perf.py`。以 500 篇合成笔记预热一次，随后七次采样的中位数须严格低于预算。计时覆盖声明入口至 Hook 返回，异步模型完成时间另计。
+
 ## [2.5.0] - 2026-11-02
 
 ### 新增

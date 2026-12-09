@@ -69,7 +69,8 @@ _TMP_TTL_SEC = 3600
 _INFLIGHT_RELEASE_ATTEMPTS = 5
 _INFLIGHT_RELEASE_RETRY_SEC = 0.02
 STATS_KEYS = ("gen_id", "mode", "ok", "fail", "none", "n_sel", "n_echo_mismatch",
-              "n_catalog", "n_catalog_dropped", "n_summary_layer", "bytes", "degraded")
+              "n_catalog", "n_catalog_dropped", "n_summary_layer", "bytes", "degraded",
+              "cli_version", "requested_model", "reported_model")
 # stats_q 里 `degraded`（子进程的降级码列表）的上限：码表现有 5 个，每个都是短 ASCII 枚举
 _MAX_DEGRADED = 8
 _MAX_DEGRADED_CHARS = 32
@@ -184,6 +185,21 @@ def _clean_settings(v) -> dict:
     return out
 
 
+def diagnostic(item):
+    """对来自本地状态或历史指标的诊断再做白名单校验。"""
+    from context_vault.codex_model import safe_model, _VERSION
+    version = item.get("cli_version")
+    reason = item.get("fail")
+    if isinstance(item.get("degraded"), list) and "stale_epoch" in item["degraded"]:
+        reason = "stale_epoch"
+    if reason not in ("stale_epoch", "network", "server", "auth", "model_unavailable", "rate_limit", "timeout",
+                      "exit_nonzero", "error", "isolation_failed", "no_codex"):
+        reason = "ok" if item.get("ok") is True or reason == "ok" else "unknown"
+    return {"cli_version": version if isinstance(version, str) and _VERSION.fullmatch(version) else "unknown",
+            "requested_model": safe_model(item.get("requested_model")),
+            "reported_model": safe_model(item.get("reported_model")), "fail": reason}
+
+
 def _clean_stats(v) -> list:
     """子进程统计：只留 `STATS_KEYS`。标量键留 bool、非负 int、≤ 64 字的 str 与显式的 null（成功那条的
     `fail` 是 None，键要留着——每条键恒定）；`degraded` 只留非空、≤ 32 字的字符串，至多 8 个，不是列表时
@@ -218,6 +234,7 @@ class FineState:
     injected: list = field(default_factory=list)
     session_settings: dict = field(default_factory=dict)
     fail_streak: int = 0
+    network_streak: int = 0  # 统计出队后仍需区分连续网络失败和混合故障
     disabled_reason: "str | None" = None
     disabled_at: "float | None" = None
     calls: int = 0
@@ -230,6 +247,7 @@ class FineState:
         return {"v": FINE_VERSION, "turn_seq": self.turn_seq, "turn_started": dict(self.turn_started),
                 "supp": self.supp, "injected": list(self.injected),
                 "session_settings": dict(self.session_settings), "fail_streak": self.fail_streak,
+                "network_streak": self.network_streak,
                 "disabled_reason": self.disabled_reason, "disabled_at": self.disabled_at,
                 "calls": self.calls, "bytes_sent": self.bytes_sent, "last_fail": self.last_fail,
                 "last_ts": self.last_ts, "stats_q": list(self.stats_q)}
@@ -251,6 +269,7 @@ class FineState:
             st.injected = _clean_paths(raw.get("injected"), MAX_INJECTED, tail=True)
             st.session_settings = _clean_settings(raw.get("session_settings"))
             st.fail_streak = _int(raw.get("fail_streak")) or 0
+            st.network_streak = _int(raw.get("network_streak")) or 0
             reason = raw.get("disabled_reason")
             st.disabled_reason = reason if reason in DISABLED_REASONS else None
             st.disabled_at = _num(raw.get("disabled_at")) if st.disabled_reason else None

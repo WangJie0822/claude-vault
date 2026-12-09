@@ -7,6 +7,7 @@ paths:
   - "skills/vault-loader/scripts/_output.py"
   - "skills/vault-loader/scripts/_config_loader.py"
   - "skills/vault-loader/scripts/_candidate_pool.py"
+  - "skills/vault-loader/scripts/_recall_evidence.py"
   - "skills/vault-loader/scripts/_topic.py"
   - "skills/vault-loader/scripts/_state.py"
   - "context_vault/atomic.py"
@@ -45,7 +46,7 @@ paths:
 - **slash 命令跳过名单（`relevance.skip_slash_commands`，默认 `[]`）**：prompt 以名单内命令开头时整轮早退（gate `skipped_slash_command`）。闸门必须在信号 J **之前** —— 分词会剥掉命令名 token，之后判据就没有输入了。命令名解析 `_signal_collect.extract_slash_command_name` 与 `_strip_slash_command` **共用「到第一个空白为止」的切分口径**，由 parity 用例钉住；两者漂移会表现为「命令名被剥掉分词了、却没被名单认出来」。匹配判据是 `_decision.is_skipped_slash_command`，与同族闸门 `is_deictic_only` **并列且逐字对齐**（同签名 `(prompt, config)`、同一套 fail-open 契约：任何异常或畸形输入一律放行）—— 决策面判据集中在一处，下一个人加第七道闸门时有先例可循。**归一化的分工要说准**：名单的**类型**归一（非 list 归零、剔非 str 与空串）在 `_config_loader._normalize_relevance`，**语义**归一（大小写、前导斜杠）在判据里逐轮重算、与 `is_deictic_only` 每轮重建 `table` 同形；写成「都在 config 层单点保证」是不实的（评审 A-M-3 订正）。类型归一那处不能省：配成字符串时 `for n in "bug-batch"` 会逐字符迭代、凭空造出 `/b` `/u` `/g` 一批单字符规则，把无关命令静默拦掉。
   - 形态 B 用 `match` **锚定开头**而非 `search`：契约是「prompt 以命令开头」，用 search 时讨论中粘一段含 `<command-name>` 的文本就会被误拦（评审 A-M-1，一条未文档化的误拦通路）；前导斜杠可选，否则「harness 改形态时不静默失效」这条保留理由自己就落空了。
   - **失效可观测**：记录落自描述字段 `skip_on`（与 `topic_on` / `pin_on` 同族），报表在「配了名单却一轮都没命中」时直接点破。没有它，边界②那类必然失效与「压根没配过」完全同形。命中的轮次走极简 gate 记录（刻意只 5 个键、有守卫钉死），故带 `skip_on=True` 的记录恒为「配了但本轮没命中」，与 `gate_dist` 里的计数组合即可判别。
-  - **两条边界都会静默，改这里前必读**（2026-09-16 实测：本机 metrics 加盐 hash × transcript 对拍 335 个 slash 命令轮）：① 只拦命令名所在那一轮——skill 后续对话轮次 prompt 不以 `/` 开头，照常注入，这是用户拍板的粒度；② **只对「UPS 收到 `/cmd` 原文」的命令生效**。同批实测：`/bug-batch` 12/12 为原文形态（形态 A 命中 47、`<command-name>` 包裹形态命中 **0**），而 `/context-vault:summarize-session` 等命令所在的 **83 个 session 在 metrics 里都有 UPS 记录、gate 为空、确实注入了**，其 prompt 却对不上任何命令形态 ⇒ 加进名单拦不住。该类命令具体收到什么**未直证**（模板做过 `$ARGUMENTS` 替换，无法逐字复原比对），故文档只写到「不是命令原文」这个精度，不写「是模板展开正文」。
+  - **历史边界（已知封套现归一化）**（2026-09-16 实测：本机 metrics 加盐 hash × transcript 对拍 335 个 slash 命令轮）：① 只拦命令名所在那一轮——skill 后续对话轮次 prompt 不以 `/` 开头，照常注入，这是用户拍板的粒度；② **旧输入层只对「UPS 收到 `/cmd` 原文」的命令生效**。同批实测：`/bug-batch` 12/12 为原文形态（形态 A 命中 47、`<command-name>` 包裹形态命中 **0**），而 `/context-vault:summarize-session` 等命令所在的 **83 个 session 在 metrics 里都有 UPS 记录、gate 为空、确实注入了**，其 prompt 却对不上任何命令形态 ⇒ 加进名单拦不住。该类命令具体收到什么**未直证**（模板做过 `$ARGUMENTS` 替换，无法逐字复原比对），故文档只写到「不是命令原文」这个精度，不写「是模板展开正文」。
   - 保留 `<command-name>` 包裹形态解析（当前实测零命中）是**失败方向不对称**的取舍：只认原文形态时，harness 哪天改成包裹形态，判据会恒返回空串、整个名单静默失效，与「用户没配」现象完全一致；多认一种形态只花一条正则，且有用例覆盖、不是死代码。
   - 同批实测顺带推翻一个常见直觉：**命令轮并非「反正也不注入」**——69 条匹配记录里 66 条 `n_admitted > 0`（多数 100~300），`/merge-skill-bundle` 25/25、`/superpowers:brainstorming` 18/18 全部注入。
 - **停用逃生阀**：环境变量 `VAULT_LOADER_DISABLE=1`（单进程）/ 文件 `~/.context-vault/.disabled`（持续；旧 `~/.claude/.vault-loader-disabled` 仍兼容）/ config `enabled:false`（永久）/ 项目 CLAUDE.md 注释 `<!-- vault-loader: dis​able -->`（亦支持 `tags=[...]`、`extra_paths=[...]`，注：disable 中插入零宽空格 U+200B 防止被自身的 `_DISABLE_RE` 正则误命中）。

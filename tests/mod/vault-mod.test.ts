@@ -14,6 +14,11 @@ async function sidHash(): Promise<string> {
   return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('').slice(0, 24)
 }
 
+// 新版宿主把多个插件的内容放进同一容器。旧版直接返回插件自身的布局。
+function bandContent<T extends { children: any[] }>(tree: T): T {
+  return tree.children.find(node => node.part?.plugin === BAND.plugin) ?? tree
+}
+
 const BAND = {
   plugin: 'context-vault', component: 'AbovePrompt', requestId: 'band', surface: 'terminal',
   viewport: { columns: 100, rows: 30 },
@@ -572,10 +577,10 @@ test('band keeps a blank row above itself only when the host gives 3 rows or mor
   queue.push(snap())
   await ups($, PID)
   let band = await $.ui.mount(BAND)
-  expect((await band.drawn()).props.marginTop).toBe(1)
+  expect(bandContent(await band.drawn()).props.marginTop).toBe(1)
   await band.unmount()
   band = await $.ui.mount({ ...BAND, props: { ...BAND.props, maxRows: 2 } })
-  expect((await band.drawn()).props.marginTop).toBe(0)
+  expect(bandContent(await band.drawn()).props.marginTop).toBe(0)
 })
 
 test('gate snapshot refreshes llm but keeps the list', async ($, on) => {
@@ -1426,7 +1431,7 @@ test('the band text sits in a shrinkable cell and the button sits in a non-shrin
   queue.push(snap())
   await ups($, PID)
   const band = await $.ui.mount(BAND)
-  const row = (await band.drawn()).children[0]
+  const row = bandContent(await band.drawn()).children[0]
   expect(row.props.flexDirection).toBe('row')
   expect(row.children.map((c) => c.type)).toEqual(['Box', 'Box'])
   expect(row.children[0].props).toMatchObject({ flexGrow: 1, flexShrink: 1, minWidth: 0 })

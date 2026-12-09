@@ -469,6 +469,15 @@ def _is_opt_out_path(cwd: Path, opt_out: list[str]) -> bool:
 _SYSTEM_PROMPT_SOURCES = frozenset({"system"})
 
 
+def _recall_input(prompt):
+    """可选的纯输入层；加载失败时调用方继续使用原文。"""
+    try:
+        from context_vault.recall_input import normalize_recall_input
+        return normalize_recall_input(prompt)
+    except Exception:
+        return None
+
+
 def _is_system_injected_prompt(hook_input: dict, prompt: str) -> bool:
     """判定该 prompt 是否系统注入（非用户手输），用于跳过知识库注入。
     - promptSource/prompt_source 命中已实证的系统来源黑名单（system）即跳过；该字段未文档化为
@@ -488,6 +497,9 @@ def _is_system_injected_prompt(hook_input: dict, prompt: str) -> bool:
         return True
     if prompt.lstrip().startswith("<task-notification>"):
         return True
+    recalled = _recall_input(prompt)
+    if recalled is not None and recalled.no_recall:
+        return True  # 显式opt-out，不证明发送者身份，也不阻断宿主提交。
     return False
 
 
@@ -619,7 +631,7 @@ def render_supp_section(supp_paths, active_entries: dict, already: set, short_ch
 
 
 def build_injection_text_ups(scored, keywords_str, prompt_keywords, ups_cfg, rel_cfg, vault_path,
-                             hits_by_path=None, fulltext_path=_UNSET):
+                             hits_by_path=None, fulltext_path=_UNSET, compact=False):
     """组装 UserPromptSubmit 注入正文。
     scored: list[(total, topical, entry)] 按 total 降序。
     返回 (text, injected_paths, fulltext_title|None)。
@@ -702,7 +714,7 @@ def build_injection_text_ups(scored, keywords_str, prompt_keywords, ups_cfg, rel
             for (_tot, _top, e), _dist in zip(rest, rest_hits):
                 out_lines.append(note_line(
                     e.path, e, vault_path, short_chars=short_chars,
-                    annot=coarse_annot(_confidence_label(_top, _dist, conf_high), _dist)))
+                    compact=compact, annot=coarse_annot(_confidence_label(_top, _dist, conf_high), _dist)))
         injected_paths = [ft_entry.path] + [e.path for _, _, e in rest]
         return "\n".join(out_lines), injected_paths, ft_entry.path
 
@@ -727,7 +739,7 @@ def build_injection_text_ups(scored, keywords_str, prompt_keywords, ups_cfg, rel
         conf = _confidence_label(_top, hit_list, conf_high)
         # 标题、摘要、路径的净化都在 note_line 里（F5 与 spec §8.1 的伪造路径防线在同一处）
         out_lines.append(note_line(e.path, e, vault_path, short_chars=short_chars,
-                                   annot=coarse_annot(conf, hit_list)))
+                                   annot=coarse_annot(conf, hit_list), compact=compact))
     out_lines.append("")
     out_lines.append("💡 `/vault <关键词>` 可检索更多笔记")
     injected_paths = [e.path for _, _, e in top_n]
@@ -1019,6 +1031,15 @@ def _stat_int(v) -> int:
     return v if isinstance(v, int) and not isinstance(v, bool) and v > 0 else 0
 
 
+def _metric_model(config):
+    """Codex 自定义模型值可能夹有 URL 或凭据，指标只记公开型号。"""
+    value = get_value(config, "fine_model")
+    if getattr(config, "host", None) == "codex":
+        from context_vault.codex_model import safe_model
+        return safe_model(value)
+    return str(value)
+
+
 def _annotate_fine(tf) -> None:
     """完整决策记录上的精排计数（spec §12）。只在 `_Turn.full_record` 时调，且在 `_finish_fine` 之后调：
     写回失败记的 `degraded=lock` 由这里落盘。只读 `tf`：补充的时效丢弃与复核丢弃数都在它上面。
@@ -1046,6 +1067,7 @@ def _annotate_fine(tf) -> None:
             n_supp_delivered=n_del,
             n_supp_late_delivered=n_del if tf.late else 0,
             bytes_sent=_stat_int(tf.state.bytes_sent) + sum(_stat_int(s.get("bytes")) for s in stats),
+            fine_diagnostics=[_fine_state.diagnostic(s) for s in stats if s.get("cli_version")],
             n_fine_done=len(stats),
             n_fine_fail=sum(1 for s in stats if s.get("ok") is False),     # n_fine_done 里失败的那几次
             llm_none=sum(1 for s in stats if s.get("none") is True),
@@ -1203,11 +1225,14 @@ def _fine_payload(tf, mode: str, gen: str, slot: str, *, prompt: str, hook_input
     from copy import copy
     cfg = copy(config)  # 保留受信 HostConfig 的宿主、模型与代际属性；只替换顶层 vault_path。
     cfg["vault_path"] = str(vault_path)       # 本轮已 expanduser 的 vault，与粗排读的是同一个
+    recalled = _recall_input(prompt)
     return build_fine_payload(
         mode, prompt=prompt or "", config=cfg, gen_id=gen, src_seq=tf.turn_seq, slot=slot,
         transcript_path=str(hook_input.get("transcript_path") or ""),
         injected=_payload_injected(tf, turn_injected), excluded=sorted(excluded_paths),
-        prev_words=list(prev_words), extra_paths=[str(x) for x in extra_paths])
+        prev_words=list(prev_words), extra_paths=[str(x) for x in extra_paths],
+        query_text=recalled.query_text if recalled is not None else prompt,
+        current_prompt_id=str(hook_input.get("prompt_id") or ""))
 
 
 def _maybe_spawn(turn: _Turn, *, cwd: Path, hook_input: dict, prompt: str, vault_path: Path,
@@ -1386,6 +1411,8 @@ def _main_impl(turn: _Turn, hook_input=None, *, adapter=None) -> int:
 
     cwd = Path(hook_input.get("cwd", os.getcwd()))
     prompt = hook_input.get("prompt", "")
+    recalled = _recall_input(prompt)
+    query_text = recalled.query_text if recalled is not None else prompt
     if adapter is None:
         _bind_report(turn, hook_input)
     else:
@@ -1562,7 +1589,7 @@ def _main_impl(turn: _Turn, hook_input=None, *, adapter=None) -> int:
 
     # 信号 J（剥 slash + 英文切分 + CJK bigram + 头尾截断均由 relevance 控制）
     prompt_keywords = collect_signal_j_prompt_keywords(
-        prompt,
+        query_text,
         rel_cfg.get("strip_slash_command", True),
         rel_cfg.get("split_english_token", True),
         rel_cfg.get("en_subtoken_min", 4),
@@ -1578,9 +1605,16 @@ def _main_impl(turn: _Turn, hook_input=None, *, adapter=None) -> int:
         return _finish_with_metrics(turn, config, cwd)
 
     # 触发点1：关键词数不足 → 静默早退（补充同上）。单一真源 gate_keywords（与
-    # decide_injection 内部共用同一函数）；在 cache/state IO 之前立即判定。
+    # decide_injection 内部共用同一函数）；仅完整短标识候选可延后到语料确认后判定。
     gate_reason, _ = gate_keywords(prompt_keywords, config)
+    pending_keyword_gate = False
     if gate_reason == "too_few_keywords":
+        try:
+            from scripts._recall_evidence import short_identifier_candidates
+            pending_keyword_gate = bool(short_identifier_candidates(query_text))
+        except Exception as exc:
+            _report_nonfatal("短标识探测失败，保留关键词闸门", exc)
+    if gate_reason == "too_few_keywords" and not pending_keyword_gate:
         _gate_releases_supp(turn)
         _stage_gate_record(turn, config, hook_input, "too_few_keywords")
         return _finish_with_metrics(turn, config, cwd)
@@ -1621,6 +1655,10 @@ def _main_impl(turn: _Turn, hook_input=None, *, adapter=None) -> int:
 
     entries, cache_status = load_cache_status(vault_path)
     if not entries:
+        if pending_keyword_gate:
+            _gate_releases_supp(turn)
+            _stage_gate_record(turn, config, hook_input, "too_few_keywords")
+            return _finish_with_metrics(turn, config, cwd)
         # prompt 路径只产笔记（无 commit/worklog 组），cache 空即无可注入，早退。
         # 与 SessionStart「cache 空不早退」语义相反但合理——勿误将两处对齐。
         #
@@ -1638,6 +1676,27 @@ def _main_impl(turn: _Turn, hook_input=None, *, adapter=None) -> int:
     weights = config["scoring"]
     # 第1层：归档与工作日志不进召回池（判据与理由见 `_active_entries`）。
     active_entries = _active_entries(entries, rel_cfg)
+    select_display = None
+    try:
+        from scripts._recall_evidence import select_display_candidates, expand_short_identifiers
+        select_display = select_display_candidates
+        short_ids = expand_short_identifiers(query_text, active_entries)
+        if short_ids - prompt_keywords:
+            prompt_keywords = collect_signal_j_prompt_keywords(
+                query_text, rel_cfg.get("strip_slash_command", True),
+                rel_cfg.get("split_english_token", True), rel_cfg.get("en_subtoken_min", 4),
+                split_cjk_bigram=rel_cfg.get("split_cjk_bigram", True),
+                max_keywords=rel_cfg.get("max_prompt_keywords", 30), extra_identifiers=short_ids)
+            signals.prompt_keywords = prompt_keywords
+    except Exception as exc:
+        _report_nonfatal("展示证据准备失败，沿用宽候选", exc)
+
+    # 语料恢复后仍按同一门槛与预算收口；未知短词不会因为延后检查而放行。
+    gate_reason, _ = gate_keywords(prompt_keywords, config)
+    if gate_reason == "too_few_keywords":
+        _gate_releases_supp(turn)
+        _stage_gate_record(turn, config, hook_input, "too_few_keywords")
+        return _finish_with_metrics(turn, config, cwd)
 
     excluded_paths: frozenset = frozenset()
     user_pins_req: list = []
@@ -1654,6 +1713,23 @@ def _main_impl(turn: _Turn, hook_input=None, *, adapter=None) -> int:
     # 自动全文默认关（spec 2026-10-13 §8.2）：关时决策层不再按 upgrade_candidate 放行、不选全文。
     decision = decide_injection(active_entries, signals, weights, config, state,
                                 auto_fulltext=bool(get_value(config, "auto_fulltext")))
+    # 宽候选与真实展示分离：不给精排缩池，不把未展示的笔记标成已注入。
+    max_notes = int(get_value(config, "user_prompt_submit.max_notes"))
+    coarse_on = bool(get_value(config, "coarse_inject"))
+    display_admitted = decision.admitted if coarse_on and max_notes > 0 else []
+    if select_display is not None and display_admitted:
+        try:
+            from scripts._candidate_pool import main_repo_basename, project_note_prefixes
+            from scripts._state import _repo_root
+            prefixes = tuple(project_note_prefixes(main_repo_basename(_repo_root(cwd)), i_result.extra_paths))
+            projects = {ed.path for ed in decision.admitted if ed.path.startswith(prefixes)}
+            display_admitted = select_display(
+                decision.admitted, active_entries, query_text, prompt_keywords, topic_words,
+                project_paths=projects, fulltext_path=decision.fulltext_path)
+        except Exception as exc:
+            _report_nonfatal("展示证据复核失败，沿用宽候选", exc)
+    display_paths = {ed.path for ed in display_admitted}
+    display_fulltext = decision.fulltext_path if decision.fulltext_path in display_paths else None
     # 过闸：此后是打分轮的发起、记录构造与渲染。fine 写回按它消费子进程统计（`_finish_with_metrics`），
     # `_maybe_spawn` 在它之前拒绝发起（见 `_Turn.mark_scored`）
     turn.mark_scored()
@@ -1663,10 +1739,8 @@ def _main_impl(turn: _Turn, hook_input=None, *, adapter=None) -> int:
     # 本轮要渲染的会话级内容（spec §4 ⑥⑦⑧）。粗排清单在三种情况下不展示：admitted 为空、粗排关
     # （coarse_inject=false，F31：打分照跑）、粗排篇数为 0——这三种都走下面「单独成篇」的分支。
     short_chars = rel_cfg["short_summary_chars"]
-    max_notes = int(get_value(config, "user_prompt_submit.max_notes"))
     ups_cfg = dict(ups_cfg, max_notes=max_notes)          # F40：会话设置可调，区间 [0, 8] 已在单点截断
-    coarse_on = bool(get_value(config, "coarse_inject"))
-    show_coarse = coarse_on and max_notes > 0 and bool(decision.admitted)
+    show_coarse = coarse_on and max_notes > 0 and bool(display_admitted)
     # LLM 点名的对账字段（pin_kwargs）仍用 pinned_paths（N5）；渲染用剔除本会话排除之后的列表，
     # 名额由 split_pin_budget 与手动钉住合计分配（spec 2026-10-09 mod §6.2）。
     user_cap, llm_cap = split_pin_budget(len(user_pins_req), config)
@@ -1678,7 +1752,8 @@ def _main_impl(turn: _Turn, hook_input=None, *, adapter=None) -> int:
     if tf is not None and _fine_flow is not None:
         try:
             supp_kept, supp_dropped = _fine_flow.recheck_supp(
-                _supp_ready(tf, active_entries, excluded_paths), active_entries, prompt_keywords)
+                _supp_ready(tf, active_entries, excluded_paths), active_entries, prompt_keywords,
+                query_text=query_text)
         except Exception as exc:  # noqa: BLE001
             _report_nonfatal("精排补充复核失败", exc)
     if tf is not None:
@@ -1692,8 +1767,12 @@ def _main_impl(turn: _Turn, hook_input=None, *, adapter=None) -> int:
     # （`_topic.first_round_done`：state=ok，或旧 entry 有词）——不按「有词或有点名」判：子进程在无候选时写
     # 的 ok 占位没有词，那样判会每轮付费重发首轮（F35）。
     topics_ok = _first_round_done(cwd, hook_input, ups_cfg) if (fine_on and tf is not None) else False
-    turn_injected = (([ed.path for ed in decision.admitted[:max_notes]] if show_coarse else [])
-                     + pinned_render + user_pins + supp_kept)
+    coarse_paths = []
+    if show_coarse:
+        coarse_paths = ([display_fulltext] + [ed.path for ed in display_admitted
+                         if ed.path != display_fulltext][:max_notes - 1]
+                        if display_fulltext else [ed.path for ed in display_admitted[:max_notes]])
+    turn_injected = coarse_paths + pinned_render + user_pins + supp_kept
     spawn_outcome = _maybe_spawn(
         turn, cwd=cwd, hook_input=hook_input, prompt=prompt, vault_path=vault_path, config=config,
         active_entries=active_entries, excluded_paths=excluded_paths, topics_ok=topics_ok,
@@ -1749,7 +1828,7 @@ def _main_impl(turn: _Turn, hook_input=None, *, adapter=None) -> int:
                 supp_on=fine_supplement_on(config),
                 catalog_on=bool(get_value(config, "fine_catalog")),
                 ft_on=bool(get_value(config, "auto_fulltext")),
-                fine_model=str(get_value(config, "fine_model")),
+                fine_model=_metric_model(config),
                 pin_max=pin_max,
                 supp_max=supp_cap,
                 fmt=FMT_VERSION,
@@ -1848,9 +1927,9 @@ def _main_impl(turn: _Turn, hook_input=None, *, adapter=None) -> int:
         return _finish_with_metrics(turn, config, cwd)
 
     # 渲染层沿用 (total, topical, entry) 三元组形态：由 EntryDecision + active_entries 还原。
-    scored = [(ed.total, ed.topical, active_entries[ed.path]) for ed in decision.admitted]
+    scored = [(ed.total, ed.topical, active_entries[ed.path]) for ed in display_admitted]
     # H-A：决策层已算好的命中词随三元组一起下传，渲染层不再重算（热路径 O(N) 白算回收）。
-    hits_by_path = {ed.path: ed.hits for ed in decision.admitted}
+    hits_by_path = {ed.path: ed.hits for ed in display_admitted}
 
     dry_run = config.get("dry_run", False)
     display_cfg = config.get("display", {})
@@ -1859,7 +1938,7 @@ def _main_impl(turn: _Turn, hook_input=None, *, adapter=None) -> int:
 
     injection_text, injected_paths, fulltext_title = build_injection_text_ups(
         scored, keywords_str, prompt_keywords, ups_cfg, rel_cfg, vault_path,
-        hits_by_path=hits_by_path, fulltext_path=decision.fulltext_path)
+        hits_by_path=hits_by_path, fulltext_path=display_fulltext, compact=adapter is not None)
     if pinned_render:
         # 清单分支头部已有 INJECTION_NOTICE，小节不再重复一份（1A-L7）；全文分支的 out_lines 没有外层
         # 声明、fence 只包 ft_body，小节仍须自带（`fulltext_title` 非 None 即全文分支）。

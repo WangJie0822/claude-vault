@@ -82,7 +82,12 @@ def _recovery(state: FineState, stored: dict, session: dict, config: dict, now: 
     streak = reason == "streak" or (reason is None
                                     and (_int(state.fail_streak) or 0) >= _fine_state.STREAK_LIMIT)
     if streak:
-        if _num(at) and now - at >= _fine_state.DISABLE_COOLDOWN_SEC:
+        # 仅连续网络故障提前探测。额度、槽位和在飞约束仍由 spawn_blocked 等检查。
+        cooldown = _fine_state.DISABLE_COOLDOWN_SEC
+        if (getattr(config, "host", None) == "codex" and state.last_fail == "network"
+                and state.network_streak >= _fine_state.STREAK_LIMIT):
+            cooldown = 300
+        if _num(at) and now - at >= cooldown:
             return True
         return any(stored.get(k) is False and session.get(k) is True
                    for k in ("fine_rank", "fine_supplement"))
@@ -185,21 +190,22 @@ def begin_turn(session_id: str, config: dict, request_settings, now: "float | No
     return tf
 
 
-def recheck_supp(paths, entries: dict, prompt_keywords) -> "tuple[list, list]":
-    """D1-b：本轮提问关键词（信号 J，**不含**信号 K 主题词）对该篇 tag / 摘要 / keywords / 文件名
-    任一命中即通过。口径与打分一致：ASCII 词走词边界、含 CJK 走子串（`_scorer._kw_in_text`）。
-    不在 `entries` 里的篇（已删除、归档、工作日志）两边都不进，调用方按「跳过」处理。"""
+def recheck_supp(paths, entries: dict, prompt_keywords, *, query_text=None) -> "tuple[list, list]":
+    """当前业务证据复核，不以孤tag或单泛摘要词放行。
+
+    生产入口提供归一化正文；旧三参数调用用查询词拼接作保守复核，不回退宽OR。
+    不在当前entries里的篇（已删除、归档、工作日志）仍按跳过处理。
+    """
+    from ._recall_evidence import supplement_has_evidence
     kws = [k for k in (prompt_keywords or ()) if isinstance(k, str) and k]
+    query = query_text if isinstance(query_text, str) else " ".join(sorted(kws))
     kept: list = []
     dropped: list = []
     for p in paths or []:
         e = entries.get(p) if isinstance(p, str) else None
         if e is None:
             continue
-        name = p.rsplit("/", 1)[-1]
-        name = name[:-3] if name.endswith(".md") else name
-        hit = any(_keyword_hits_tags(k, e) or _keyword_hits_summary(k, e)
-                  or _keyword_hits_keywords(k, e) or _kw_in_text(k, name) for k in kws)
+        hit = supplement_has_evidence(e, query, kws)
         (kept if hit else dropped).append(p)
     return kept, dropped
 
@@ -300,9 +306,13 @@ def finish_turn(tf: "TurnFine | None", *, consume_stats: bool = True) -> None:
         st.stats_q = [s for s in q if s.get("gen_id") not in gens]
         # D11：外发字节以子进程实际送出的为准（stats_q 里的 bytes），在这里并账、只并一次
         st.bytes_sent = _nonneg(st.bytes_sent) + sum(_nonneg(s.get("bytes")) for s in popped)
-        if tf.recovered:
-            st.fail_streak, st.disabled_reason, st.disabled_at = 0, None, None
+        # 新结果可能先于父进程落盘。仅清理本轮读到的停用状态。
+        if tf.recovered and (st.disabled_at, st.disabled_reason) == (tf.state.disabled_at, tf.state.disabled_reason):
+            st.fail_streak = max(0, st.fail_streak - tf.state.fail_streak)
+            st.network_streak = min(st.fail_streak, max(0, st.network_streak - tf.state.network_streak))
+            st.disabled_reason, st.disabled_at = None, None
         if tf.lost_gen:
+            st.network_streak = 0
             st.fail_streak = (_int(st.fail_streak) or 0) + 1
             st.last_fail, st.last_ts = "lost", now
         if tf.spawned_gen:

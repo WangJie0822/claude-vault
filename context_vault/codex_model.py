@@ -198,7 +198,76 @@ def _run_tree_capped(argv, input_text: str, timeout: float, env: dict, cwd: str)
     return proc.returncode, out
 
 
-def call_codex(prompt, *, selection, timeout=120, schema=None, runner=None):
+# 诊断只接受固定类别、版本号和公开型号形态，绝不保存模型回复或错误原文。
+_VERSION = re.compile(r"\d{1,4}\.\d{1,4}\.\d{1,4}(?:-(?:alpha|beta|rc)(?:\.\d{1,4}){1,2})?")
+_PUBLIC_MODEL = re.compile(r"gpt-\d{1,2}(?:\.\d{1,2})?(?:-(?:sol|astra|terra|luna|mini|nano|codex|pro))?")
+
+
+def safe_model(value):
+    return value if isinstance(value, str) and _PUBLIC_MODEL.fullmatch(value) else "unknown"
+
+
+def _failure(detail):
+    """CLI 的 turn.failed.error.message 常嵌有第二层服务端 JSON。"""
+    message = detail.get("message")
+    if isinstance(message, str):
+        try:
+            nested = json.loads(message)
+        except (ValueError, RecursionError):
+            nested = None
+        if isinstance(nested, dict):
+            detail = nested
+    error = detail.get("error")
+    code = error.get("code") if isinstance(error, dict) else detail.get("code")
+    status = detail.get("status")
+    if code == "model_not_found":
+        return "model_unavailable"
+    if status in (401, 403) or code in ("invalid_api_key", "authentication_error"):
+        return "auth"
+    if status == 429 or code == "rate_limit_exceeded":
+        return "rate_limit"
+    if isinstance(status, int) and 500 <= status < 600:
+        return "server"
+    if code in ("connection_error", "network_error") or (
+            isinstance(message, str) and message.lower().startswith(
+                ("error sending request", "connection failed", "failed to connect", "stream disconnected before completion: error sending request"))):
+        return "network"
+    return "exit_nonzero"
+
+
+def execution_status(output, diagnostics):
+    """只解析 CLI 事件外层和终态错误，忽略助手文本与重连中的临时告警。"""
+    failure = "exit_nonzero"
+    # JSONL 只按 LF 分隔，字符串内的 U+2028 等字符属于消息正文。
+    for line in output[-131072:].split("\n"):
+        try:
+            event = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(event, dict):
+            continue
+        if event.get("type") in ("turn.started", "turn.completed") and diagnostics is not None:
+            model = safe_model(event.get("model"))
+            if model != "unknown":
+                diagnostics["reported_model"] = model
+        if event.get("type") == "turn.failed" and isinstance(event.get("error"), dict):
+            failure = _failure(event["error"])
+    return failure
+
+
+def _inspect_cli(run, executable, env, directory, timeout, diagnostics):
+    """版本探测复用受限进程树；探测失败不阻断模型调用。"""
+    try:
+        rc, output = run([executable, "--version"], input="", timeout=min(timeout, 3),
+                         env=env, cwd=directory)
+        version = output.strip().removeprefix("codex-cli ")
+        if rc == 0 and _VERSION.fullmatch(version):
+            diagnostics["cli_version"] = version
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        pass
+
+
+def call_codex(prompt, *, selection, timeout=120, schema=None, runner=None, diagnostics=None):
     """保留同一 CODEX_HOME/profile/provider；隔离发现失败时不发起模型调用。"""
     global LAST_FAIL
     LAST_FAIL = None
@@ -211,6 +280,9 @@ def call_codex(prompt, *, selection, timeout=120, schema=None, runner=None):
         if (not isinstance(prompt, str) or isinstance(timeout, bool) or not isinstance(timeout, (int, float))
                 or not math.isfinite(timeout) or timeout <= 0):
             raise ValueError("invalid call")
+        if diagnostics is not None:
+            diagnostics.clear()
+            diagnostics.update(requested_model=safe_model(model), reported_model="unknown", cli_version="unknown")
         executable = find_codex()
         if executable is None:
             LAST_FAIL = "no_codex"
@@ -229,6 +301,11 @@ def call_codex(prompt, *, selection, timeout=120, schema=None, runner=None):
             options += ["-c", setting]
         run = runner or (lambda argv, *, input, timeout, env, cwd: _run_tree_capped(argv, input, timeout, env, cwd))
         deadline = time.monotonic() + timeout
+        if diagnostics is not None:
+            _inspect_cli(run, executable, env, directory, timeout, diagnostics)
+            timeout = deadline - time.monotonic()
+            if timeout <= 0:
+                raise subprocess.TimeoutExpired(executable, 0)
         rc, discovered = run([executable, *options, "-C", directory, "mcp", "list", "--json"],
             input="", timeout=min(15, timeout), env=env, cwd=directory)
         try:
@@ -254,9 +331,10 @@ def call_codex(prompt, *, selection, timeout=120, schema=None, runner=None):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise subprocess.TimeoutExpired(argv, timeout)
-        rc, _ = run(argv, input=prompt, timeout=remaining, env=env, cwd=directory)
+        rc, events = run(argv, input=prompt, timeout=remaining, env=env, cwd=directory)
+        failure = execution_status(events, diagnostics)
         if rc != 0:
-            LAST_FAIL = "exit_nonzero"
+            LAST_FAIL = failure
             return None
         if not output.is_file() or output.stat().st_size > 2 * 1024 * 1024:
             raise ValueError("invalid output")

@@ -6,12 +6,14 @@
 
 从可信当前线程上下文取得线程 ID，并与 rollout 首条 metadata 核对。`CODEX_THREAD_ID` 只作待核验的输入；缺失、身份不一致或 incomplete 时停下，不按 cwd 的最新 mtime 猜测。
 
+先按 [全文续读与主题覆盖核对](session-coverage.md) 取得固定 BEFORE。正文逐页跟随 next_offset 读至末尾，保持 source_digest 与截止点一致，回读笔记后生成 COVERAGE_FILE；下面的读取与标记命令必须使用该范围，不能只读取 timerange/touched-repos。
+
 以下为 Bash 示例；SS 与线程 ID 都须先取得。PowerShell 用等价参数列表传值。
 
 ```bash
 python3 "$SS/scan_sessions.py" --runtime codex --thread-id "$CODEX_THREAD_ID" --timerange "$PWD"
 python3 "$SS/scan_sessions.py" --runtime codex --thread-id "$CODEX_THREAD_ID" --touched-repos "$PWD"
-python3 "$SS/scan_sessions.py" --runtime codex --session "$CODEX_THREAD_ID" --parse --max-chars 30000
+python3 "$SS/scan_sessions.py" --runtime codex --session "$CODEX_THREAD_ID" --parse --before "$BEFORE" --max-chars 12000
 ```
 
 正文来源只取解析器的规范消息；不把工具回显、developer 指令、reasoning 或加密块当成用户内容。修改工具无法识别时，按 `touched_files_status=unknown` 表述，结合实际 git diff 核对，不声称零修改。解析文本截断后应继续读取该精确会话的相关部分，不凭标题补全事实。
@@ -23,7 +25,7 @@ python3 "$SS/scan_sessions.py" --runtime codex --session "$CODEX_THREAD_ID" --pa
 `rebuild_index.py` 只更新已有 `CLAUDE.md` 的索引区；检查报告的 `index_updated` 与 `cache_written`，并读取根索引、分类索引和 cache。缺少索引文件/标记时按 Vault 的初始化约定处理，保留已有正文；退出码为 0 本身不代表索引已更新。使用通用流程的 `--emit all` 同步分类索引。
 
 ```bash
-python3 "$SS/scan_sessions.py" --runtime codex --mark "$CODEX_THREAD_ID"
+python3 "$SS/scan_sessions.py" --runtime codex --mark "$CODEX_THREAD_ID" --coverage-file "$COVERAGE_FILE"
 ```
 
 标记命令再次验证来源完整性；失败不得报告已总结成功。不要用按目录选最新的 Claude `--mark-current` 示例替代。历史补录先运行 `--runtime codex --days <N>` 列表，让用户选择，再对选定的 `--session <id...> --parse` 逐个总结；只有成功者进入 `--mark`，保留其他宿主的 manifest 条目。`skipped_sources` 要告知，不能解释为不存在会话。

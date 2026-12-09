@@ -35,9 +35,9 @@ def _kw_in_text(keyword: str, text: str) -> bool:
     if not k:
         return False   # 兜底：空串不应命中所有文本（防 _ASCII_TOKEN_RE.fullmatch('')=None 落入子串分支恒 True）
     t = text.lower()
-    if _ASCII_TOKEN_RE.fullmatch(k):
-        return _boundary_re(k).search(t) is not None
-    return k in t
+    if k not in t:
+        return False
+    return not _ASCII_TOKEN_RE.fullmatch(k) or _boundary_re(k).search(t) is not None
 
 
 @dataclass

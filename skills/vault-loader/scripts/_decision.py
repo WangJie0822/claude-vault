@@ -113,6 +113,9 @@ _DEICTIC_WORDS = frozenset({
     "就这样", "如上", "同上", "谢谢", "收到", "明白", "知道了", "明白了",
     "ok", "okk", "go", "next", "yes", "y", "sure", "continue", "proceed",
     "do it", "go ahead",
+    # 用户确认的封闭承接形态；只做整串匹配，不拦包含新问题的回复。
+    "已登录", "直接跑", "继续完成优化", "继续验收", "开始执行",
+    "回答前面的问题", "同意前面的选项", "合入主分支",
 })
 
 # 只剥首尾的标点与空白。**不剥中间**——「好的，那我们改用 X」剥完中间标点会变成
@@ -148,7 +151,15 @@ def is_deictic_only(prompt, config: dict) -> bool:
             table = frozenset(
                 str(w).strip().lower() for w in words if str(w).strip()
             )
-        s = prompt.strip().strip(_DEICTIC_TRIM).strip().lower()
+        try:
+            from context_vault.recall_input import normalize_recall_input
+            recalled = normalize_recall_input(prompt)
+            if words is None and recalled.option_reply:
+                return True
+            text = recalled.query_text
+        except Exception:
+            text = prompt  # 可选归一化异常仍沿用原文，不关闭召回。
+        s = text.strip().strip(_DEICTIC_TRIM).strip().lower()
         if not s:
             return False
         return s in table
@@ -209,10 +220,12 @@ def _hit_keywords(entry: Entry, prompt_keywords) -> list[str]:
     """命中该 entry 的 tag/summary/keywords 的 prompt 关键词，保序去重。
     与精度闸门 topical 口径一致（不含 path）——path 命中不计入话题相关性，
     避免向主模型展示仅靠文件名命中的词、高估相关性。"""
+    # 先用一次归一化跳过确定不命中的词。命中仍按字段分别核对 ASCII 边界。
+    text = "\0".join((*entry.tags, entry.summary, *entry.keywords)).lower()
     return [kw for kw in sorted(prompt_keywords)
-            if _keyword_hits_tags(kw, entry)
-            or _keyword_hits_summary(kw, entry)
-            or _keyword_hits_keywords(kw, entry)]
+            if kw.lower() in text and (_keyword_hits_tags(kw, entry)
+                                       or _keyword_hits_summary(kw, entry)
+                                       or _keyword_hits_keywords(kw, entry))]
 
 
 def select_fulltext(candidates, ft_topical: float):

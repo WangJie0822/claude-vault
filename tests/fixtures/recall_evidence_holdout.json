@@ -1,0 +1,10 @@
+[
+  {"id":"identifier","query":"QuartzLedger归档丢失","keywords":["quartzledger","归档","丢失"],"entry":{"path":"topic/QuartzLedger恢复.md","summary":"索引重建步骤"},"display":true,"supplement":true},
+  {"id":"summary-independent","query":"证书轮换握手超时","keywords":["证书","轮换","握手","超时"],"entry":{"path":"topic/memo.md","summary":"证书轮换后的握手超时调查"},"display":true,"supplement":true},
+  {"id":"short","query":"TLS握手失败","keywords":["握手","失败"],"entry":{"path":"topic/TLS握手.md","summary":"密钥协商记录"},"display":true,"supplement":true},
+  {"id":"curated-phrase","query":"处理旋转协变异常","keywords":["旋转","转协","协变","异常"],"entry":{"path":"topic/geometry.md","keywords":["旋转协变"]},"display":true,"supplement":true},
+  {"id":"generic-all-fields","query":"配置设备优化","keywords":["配置","设备","优化"],"entry":{"path":"topic/设备配置.md","tags":["配置"],"summary":"设备配置优化","keywords":["设备配置"]},"display":false,"supplement":false},
+  {"id":"tag-only","query":"QuartzLedger异常","keywords":["quartzledger","异常"],"entry":{"path":"topic/general.md","tags":["QuartzLedger"],"summary":"通用流程说明"},"display":false,"supplement":false},
+  {"id":"parent-directory","query":"NebulaSync同步失败","keywords":["nebulasync","同步","失败"],"entry":{"path":"NebulaSync/memo.md","summary":"常规操作记录"},"display":false,"supplement":false},
+  {"id":"identifier-substring","query":"sync","keywords":["sync"],"entry":{"path":"topic/NebulaSync.md","summary":"常规说明"},"display":false,"supplement":false}
+]

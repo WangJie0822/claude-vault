@@ -1,7 +1,6 @@
 """Small cross-platform atomic JSON update primitives with a lease lock."""
 from __future__ import annotations
 
-import errno
 import json
 import os
 import secrets
@@ -11,31 +10,43 @@ from pathlib import Path
 from typing import Callable, Iterator
 
 
+def _windows_owner_alive(pid: int) -> bool:
+    """只请求等待权限。打开失败仅在 PID 不存在时允许提前回收。"""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel.WaitForSingleObject.restype = wintypes.DWORD
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.CloseHandle.restype = wintypes.BOOL
+    synchronize = 0x00100000
+    handle = kernel.OpenProcess(synchronize, False, pid)
+    if not handle:
+        return ctypes.get_last_error() != 87  # ERROR_INVALID_PARAMETER
+    try:
+        # 退出后若仍有句柄，OpenProcess 可以成功。仅 WAIT_OBJECT_0 证明已退出。
+        return kernel.WaitForSingleObject(handle, 0) != 0
+    finally:
+        kernel.CloseHandle(handle)
+
+
 def _owner_alive(lock: Path) -> bool:
     try:
         raw = lock.read_text(encoding="ascii", errors="replace").split()
         pid = int(raw[0])
+        if not 0 < pid <= 0xFFFFFFFF:
+            return True
+        if os.name == "nt":
+            return _windows_owner_alive(pid)
         os.kill(pid, 0)
         return True
     except ProcessLookupError:
         return False
-    except OSError as exc:
-        # ⚠️ Windows 的 `os.kill(pid, 0)` 对**不存在的 PID** 抛的是
-        # `OSError(errno=EINVAL, winerror=87)`，不是 `ProcessLookupError`
-        # （本机实测：CPython 3.14.7 / Win11，未使用的高位 PID 与已退出且句柄
-        # 已释放的进程都是这个形态）。旧代码把它归进下面的「歧义」分支恒判活，
-        # 于是 `lease_lock` 的陈旧锁接管在 Windows 上是**死代码**：任何被硬杀的
-        # hook（宿主超时、Ctrl-C、断电、OOM）留下的 `.lock` 会永久卡死该目标，
-        # 此后每次 `update_json` 空转到 timeout 再抛——注入去重与事件幂等全部
-        # 静默失效，且每轮固定多付 timeout 秒（实测 0.175s → 2.15s）。
-        if os.name == "nt" and (getattr(exc, "winerror", None) == 87
-                                or exc.errno == errno.EINVAL):
-            return False
-        # 其余情形（POSIX 上他用户进程的 PermissionError 等）语义确实是
-        # 「无法判定」，保守判活——多等一会儿好过放进第二个写者。
-        return True
-    except (ValueError, IndexError):
-        # 含 UnicodeDecodeError（ValueError 子类）：lock 内容不可解析时同样保守判活。
+    except (OSError, ValueError, IndexError, OverflowError):
+        # 权限不足、锁内容损坏等不确定情况保留到硬租约过期。
         return True
 
 

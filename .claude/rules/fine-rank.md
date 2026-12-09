@@ -42,8 +42,9 @@ paths:
 
 - 候选在子进程里构造（`_fine_input`）：排除集同时作用于摘要层与目录层；目录层超预算时先留宽召回 topical>0 的条目，其余按 mtime 丢旧（F63）；进 prompt 的文本单行净化、剥不可见字符、以 «» 包裹。
 - 回显校验：编号后必须紧跟 «文件名» 回显，归一（NFKC + casefold，去 `.md`）后回显须是候选文件名的前缀（含整名，至少 4 个字符或整名），回显比文件名更长不算；缺回显也按不一致丢弃，计 `n_echo_mismatch`。
-- 时效（D1 / D10）：补充只投递给 `turn_seq == src_seq + 1` 的那一轮；子进程写回晚于第 `src_seq + 1` 轮的开始时刻时放宽到 `src_seq + 2`；`turn_started` 缺该项时不放宽。投递轮另需本轮提问关键词（不含主题词）命中该篇 tag / 摘要 / keywords / 文件名之一。指代型与关键词不足的闸门轮不认领、不投递（`_fine_flow.release_supp_claim`）：补充留给下一个过闸轮照上述时效判，写回早于闸门轮开始的在那一轮按时效丢弃并计数，晚于的在第 `src_seq + 2` 轮走放宽档。
-- 承接性提问（相对「用户最近几轮的提问」没有新话题）判 NONE 的规则只在补充模板 `_topic._SUPP_TPL` 里（批次 3c）：首轮点名模板与两者共用的 `_SEL_RULES` 不加（用户决定；评审 R1：首轮点名判 NONE 会让整个会话没有点名）；模型看不到助手的回答，判据只用本轮与最近几轮提问两栏。不加启发式的承接词表闸门（用户决定）。守卫在 `test_fine_select.py`。
+- 时效（D1 / D10）：补充只投递给 `turn_seq == src_seq + 1`；晚于该轮开始写回时才放宽到 `src_seq + 2`，缺开始时刻不放宽。投递另走`_fine_flow.recheck_supp()`的当前业务证据，不用历史主题词代替当前问题；孤tag/单泛摘要词不能放行，缺keywords可用合格标题或独立摘要。指代/关键词不足轮不认领、不投递，保留原有时效与计数；排除、隐私和编号回显仍为独立门禁。
+- 模型承接NONE规则仍只在`_SUPP_TPL`，不加首轮/共享模板。输入归一化后，核心另拦用户已确认的有限无新信息整串及结构化纯选项；自定义指代表完全替换和关闭语义保持，带新问题必须放行。已有LLM会话pin与人工pin生命周期不变，不能把严格补充解释为清理存量pin。
+- fine payload的`prompt`保留原文，`query_text`为可选业务正文；Claude有`current_prompt_id`时按transcript的`promptId`只排当前，未落盘不删同文历史，无id旧payload保留原文本排重限制；Codex先按`before`截断，不按正文删除历史重复。合法历史先来源过滤/身份排重，再归一化；业务正文用于宽词与模型，不新增raw持久化/外发。
 - 补充只投递一次。主题词：首轮点名模式整体覆盖（词、点名与 `state=ok` 一起写）；补充模式成功调用刷新主题词，但解析出 0 个词时保留上一份，也不改首轮的 `state` / `fail`（F01）。
 
 ### 配置与会话设置
@@ -76,6 +77,8 @@ paths:
 - 工作日志不进粗排与精排候选（W1）：判据 `is_worklog`（路径首段为 `工作日志` 或 category 含它）在 vault-loader（`_candidate_pool`）与 summarize-session（`_summary`）各一份，由仓库根 `tests/test_worklog_parity.py` 对拍钉住一致（先例 `is_system_index_name`）。SessionStart 的近期日志清单走信号 F 直接扫目录，不受影响。
 
 ## 历史订正
+
+- 召回质量优化经用户明确确认，新增封闭承接闸门；此前决定原文是「不加启发式的承接词表闸门（用户决定）」，当时只在补充模板判NONE。该旧决定被本次确认替代，首轮NONE模板风险与旧实证仍保留；不是在归一化授权下隐式扩展。补充的原OR契约「tag / 摘要 / keywords / 文件名任一命中」同时退役，时效不变。
 
 - 「每个 TTL 窗口最多提炼一次」的承诺退役（F53）：它写在 `vault-loader.md` 迁移原文（`has_recent_topic_attempt` 的 docstring 承诺）与 vault-loader 的 SKILL.md 里。2.4.0 起首轮失败后下一轮继续走首轮模式，代价改由失败停用与每会话调用上限收敛。
 - `vault-loader.md` 迁移原文会话 pin 一条里的 `_PENDING_PIN_ACCOUNT` 已收进 `prompt_submit_load._Turn.pending_pin`（Q-H1），延迟到 flush 成功后才翻的语义不变。

@@ -67,11 +67,12 @@ def test_update_roundtrip(canon):
 def test_to_json_keys_never_carry_prompt_text():
     """F16：fine 状态只有这些键——不存 prompt、K 轮文本、目录。"""
     assert set(fs.FineState().to_json()) == {
-        "v", "turn_seq", "turn_started", "supp", "injected", "session_settings", "fail_streak",
+        "v", "turn_seq", "turn_started", "supp", "injected", "session_settings", "fail_streak", "network_streak",
         "disabled_reason", "disabled_at", "calls", "bytes_sent", "last_fail", "last_ts", "stats_q"}
 
 
 @pytest.mark.parametrize("raw,attr,expected", [
+    ({"network_streak": True}, "network_streak", 0),
     ({"turn_seq": True}, "turn_seq", 0),
     ({"turn_seq": -1}, "turn_seq", 0),
     ({"turn_seq": "3"}, "turn_seq", 0),

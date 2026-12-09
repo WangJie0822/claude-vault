@@ -1,13 +1,86 @@
+import errno
 import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 from obsidian_cli import ObsidianCLI, Degraded, DEFAULT_ENABLED, _config_enabled
+
+
+def _write_command(tmp_path, op, *content):
+    script = Path(__file__).resolve().parents[1] / "scripts" / "obsidian_cli.py"
+    env = dict(os.environ, HOME=str(tmp_path), USERPROFILE=str(tmp_path))
+    return subprocess.run(
+        [sys.executable, "-B", str(script), "--vault", str(tmp_path / "vault"),
+         op, "--path", "笔记/验收 note.md", *content],
+        capture_output=True, text=True, encoding="utf-8", env=env, timeout=30,
+    )
+
+
+def test_content_file_create_and_append_round_trip(tmp_path):
+    draft = tmp_path / "临时 草稿.md"
+    content = "---\n# 中文 🙂 `code` $HOME \"quoted\"\n" + "长正文🙂" * 9000
+    draft.write_bytes(content.encode("utf-8"))
+    created = _write_command(tmp_path, "create", "--content-file", str(draft))
+    assert created.returncode == 0, created.stderr
+    assert json.loads(created.stdout)["ok"]
+    suffix = "\n\n追加 `$()\'\n"
+    draft.write_bytes(suffix.encode("utf-8"))
+    appended = _write_command(tmp_path, "append", "--content-file", str(draft))
+    assert appended.returncode == 0, appended.stderr
+    assert json.loads(appended.stdout)["ok"]
+    assert (tmp_path / "vault/笔记/验收 note.md").read_text(encoding="utf-8") == content + suffix
+
+
+@pytest.mark.parametrize("case", ["missing", "bad-utf8", "both", "neither"])
+def test_content_file_input_errors_preserve_existing_note(tmp_path, case):
+    existing = _write_command(tmp_path, "create", "--content", "original")
+    assert existing.returncode == 0, existing.stderr
+    draft = tmp_path / "draft.md"
+    if case == "bad-utf8":
+        draft.write_bytes(b"\xff")
+    args = ["--content-file", str(draft)] if case != "neither" else []
+    if case == "both":
+        args += ["--content", "other"]
+    failed = _write_command(tmp_path, "append", *args)
+    assert failed.returncode == 2, failed.stdout + failed.stderr
+    if case in {"missing", "bad-utf8"}:
+        assert "cannot read UTF-8 draft" in failed.stderr
+    assert (tmp_path / "vault/笔记/验收 note.md").read_bytes() == b"original"
+
+
+def test_append_timeout_does_not_replay_dispatched_write(tmp_vault, monkeypatch):
+    cli = ObsidianCLI(str(tmp_vault), enabled=True)
+    target = tmp_vault / "note.md"
+    target.write_text("original\n", encoding="utf-8")
+    monkeypatch.setattr(cli, "_ensure_ready", lambda: {"ok": True})
+
+    def append_then_timeout(_args):
+        with target.open("a", encoding="utf-8") as stream:
+            stream.write("one append\n")
+        return {"ok": False, "reason": "cli-timeout"}
+
+    monkeypatch.setattr(cli, "_cli", append_then_timeout)
+    result = cli.append_note("note.md", "one append\n")
+    assert target.read_text(encoding="utf-8") == "original\none append\n"
+    assert result["ok"] is False and result["reason"] == "cli-timeout"
+
+
+def test_create_falls_back_when_posix_rejects_long_command(tmp_vault, monkeypatch):
+    cli = ObsidianCLI(str(tmp_vault), enabled=True)
+    monkeypatch.setattr(cli, "_ensure_ready", lambda: {"ok": True})
+    with patch("obsidian_cli.sys.platform", "linux"), patch(
+        "obsidian_cli.subprocess.run", side_effect=OSError(errno.E2BIG, "argument list too long")
+    ) as spawn:
+        result = cli.create_note("large.md", "长正文" * 50000)
+    spawn.assert_called_once()
+    assert result["ok"] and result["reason"] == "cli-args-too-large"
+    assert (tmp_vault / "large.md").read_text(encoding="utf-8") == "长正文" * 50000
 
 
 def test_disabled_by_default(tmp_vault, monkeypatch):

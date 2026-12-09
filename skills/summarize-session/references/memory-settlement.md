@@ -20,11 +20,11 @@
 
 ## 沉淀方式
 
-按主题聚合到对应领域笔记中（不是一个 memory 一个笔记），创建或追加。笔记格式遵循 `note-format.md`。
+按主题聚合到对应领域笔记中（不是一个 memory 一个笔记）。按 SKILL.md「创建/更新 Obsidian 笔记」流程，把正文放进 Vault 外 UTF-8 草稿，用 `obsidian_cli.py` 的 `create/append --content-file` 写入，并通过封装层回读。笔记格式遵循 `note-format.md`。
 
 ## 验证与清理
 
-1. 对每个标记为"沉淀"的 memory，确认目标笔记已成功写入（Read 验证文件存在且内容包含沉淀内容）
+1. 对每个标记为"沉淀"的 memory，用 `obsidian_cli.py read` 验证目标笔记包含本次沉淀正文。
 2. 仅对**验证通过**且**类型为 project 或 reference** 的 memory 执行 `rm` 删除，同步更新对应项目的 `MEMORY.md` 索引
 3. user/feedback 类型始终保留源文件，即使沉淀成功
 4. 验证未通过的 memory 文件保留不动，在输出中标注"⚠️ 沉淀失败，源文件已保留"

@@ -137,7 +137,7 @@ python3 "$SS/rebuild_index.py" \
 ## 追加到已有笔记
 
 - 查重优先使用 `$VAULT/.meta/frontmatter-cache.json`（缓存中 key 为相对路径，包含文件名），直接在缓存中搜索目标笔记名。缓存不存在或未命中时，回退到 Glob `$VAULT/**/<笔记名>.md` 搜索
-- 读取已有内容，找到合适的插入位置
-- 追加新章节或在现有章节下补充
-- 更新 frontmatter 的 `updated` 字段为当前日期
+- 用 `obsidian_cli.py read` 读取已有内容。要补充已有章节时，在草稿中写清所补充的主题。
+- 用 `append --content-file` 在文末追加该草稿，再经封装层回读。
+- 更新 frontmatter 的 `updated` 字段时使用封装层的 `property-set`。
 - 不破坏已有结构

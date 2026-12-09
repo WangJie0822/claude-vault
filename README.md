@@ -22,11 +22,11 @@
 | 应用内面板 | 已有桌面聊天恢复时，由启动提示驱动模型在首轮回答前自动打开该聊天的应用内网页；手输提问后现有页面更新、双会话页面与操作隔离已验收。未声明支持 Codex 原生 renderer、原生面板按钮或 AbovePrompt 常驻条。 |
 | 读取观测 | 仅结构化 `read-note` 成功读取，重复去重；失败不记，metrics 关闭零新增访问记录。普通工具、exec、子代理的读取覆盖未知。 |
 
-实跑 Windows：CLI 0.153.0、桌面引擎 0.163.0-alpha.10.2 的合成 provider 链路，以及 0.166.0-alpha.5.1 的已有聊天恢复与真实输入；这些版本不是最低版本声明。修复后全新创建聊天的首次启动、macOS / Linux 的 Codex 入口尚未真机验收。Windows 性能预算仍有七项 Codex 入口和两项 Claude 精排稳态失败，本版按已知限制发布，复跑方式见 [CHANGELOG](CHANGELOG.md)「2.5.0」。以下原有 band、终端键位与 Claude Read 权限说明均指 Claude。
+实跑 Windows：CLI 0.153.0、桌面引擎 0.163.0-alpha.10.2 的合成 provider 链路，以及 0.166.0-alpha.5.1 的已有聊天恢复与真实输入；这些版本不是最低版本声明。修复后全新创建聊天的首次启动、macOS / Linux 的 Codex 入口尚未真机验收。2.6.0 的 Windows Codex 提问预算（含指标记录）为 1,000 毫秒，启动预算为 750 毫秒。测试使用 500 篇合成笔记，预热一次后取七次中位数，异步精排只计到 Hook 返回。详见 [CHANGELOG](CHANGELOG.md)「2.6.0」。以下原有 band、终端键位与 Claude Read 权限说明均指 Claude。
 
 ### Codex 安装与信任
 
-从包含 `.agents/plugins/marketplace.json` 的 2.5.0 插件目录或已解包产物添加本地市场：
+从包含 `.agents/plugins/marketplace.json` 的 2.6.0 插件目录或已解包产物添加本地市场：
 
 ```bash
 codex plugin marketplace add "<插件目录>"
@@ -241,13 +241,13 @@ function claude { & claude.exe --plugin-dir "<插件目录绝对路径>" @args }
 
 支持 **macOS**、**Linux**、**Windows**。需要 Python **3.9** 或更高版本，更低版本不保证可用。
 
-hook 通过一个 polyglot 包装脚本运行，按以下顺序探测 Python 解释器：
+Windows 上的 Codex 在宿主 PowerShell 内执行清单中的启动脚本。清单内嵌 `hooks/run-codex-hook.ps1` 的内容，修改时需同步两个事件的 `commandWindows`。宿主通过 `PLUGIN_ROOT` 提供绝对路径，输入输出直接透传。其他入口使用跨平台包装脚本。解释器探测顺序如下。
 
 1. `py` 启动器（Windows `py.exe`）
 2. `python3`
 3. `python`
 
-hook 命令以 `/bin/sh` 执行这个包装脚本，不依赖文件的可执行位。Windows 上 Claude Code 用 Git Bash 执行本插件的 hook，需要安装 Git for Windows；没装时本插件的 hook 无法运行。若 Claude Code 提示给 hook 改用 `"shell": "powershell"`，不要照做：命令串与 PowerShell 不兼容，插件更新也会覆盖这类改动。
+Claude Code 和非 Windows 的 Codex 以 `/bin/sh` 执行包装脚本，不依赖文件的可执行位。Windows 上 Claude Code 用 Git Bash 执行本插件的 hook，需要安装 Git for Windows；没装时本插件的 hook 无法运行。若 Claude Code 提示给 hook 改用 `"shell": "powershell"`，不要照做：命令串与 PowerShell 不兼容，插件更新也会覆盖这类改动。
 
 若找不到任何 Python 解释器，hook 会**静默跳过**——绝不阻断你的 Claude Code 会话。
 
@@ -323,7 +323,19 @@ LLM 精排（默认开）在每个通过闸门的提问上都可能发起一次 
 
 大小写不敏感、前导 `/` 可省；名单项不含 `:` 时同时匹配裸名与任意 plugin 前缀，含 `:` 则精确匹配。默认空 ⇒ 不配就零行为变化。
 
-⚠️ 两条边界：**只拦命令名所在那一轮**（skill 后续的对话轮次照常注入）；且**只对 UPS 收到 `/cmd` 原文的命令生效**——部分命令（如 `/context-vault:summarize-session`）UPS 收到的不是命令原文，加进名单拦不住且无提示。命令在名单里却仍注入时，改用上表的停用方式或 `opt_out_paths`。详见 vault-loader 的 SKILL.md。
+只拦命令名所在那一轮（skill后续对话照常注入）。可识别原始slash、完整已知前导包装中的slash以及明确Markdown skill调用；只收到展开正文且没有调用名时仍无法识别，不能据正文猜命令。命令在名单里却仍注入时，可用上表停用方式或`opt_out_paths`。详见vault-loader的SKILL.md。
+
+### 自动巡检与承接回复
+
+纯保活生产方可把整个触发正文包在 `<context-vault-no-recall version="1" reason="heartbeat">` 与对应闭合标签内，明确请求不召回；只有完整已知顶层形态生效。它不证明消息来源，人工逐字提交同一协议也表示免召回；已有定时任务不会自动迁移。
+
+完整已知的浏览器前导包装、Markdown skill调用路径及async选项回答会与检索正文分离，原始身份/hash保留。“继续”“已登录”等有限承接形态不新增召回或精排；包含新问题的回复继续处理。未知、引用与畸形输入保留原文。
+
+封套遵循已有`skip_non_user_prompts`开关，在精排推进前拦截；Codex首次输入捕获复用判据、不消耗捕获额度。Markdown路径含括号或缺少明确调用名时不猜命令；slash跳过名单可识别明确调用名。
+
+粗排宽候选与展示分开：仅泛词相交时允许显示0篇，精排宽池和手动检索保留。自动补充按当前业务证据复核，宁可漏掉只靠泛标签/摘要词的笔记；这不保证全库语义准确率，也不清理旧LLM会话固定笔记。`use_tag_idf`仍控制宽候选权重，不能绕过新的展示证据层。
+
+`n_admitted`仍计宽录取，`shown`计实际展示；同词跨字段去重，短标识只恢复语料中完整匹配，沿用J输入窗口与关键词上限，不全局降低英文提词长度。原有纯CJK完整单主题展示放宽保留；缺keywords不直接排除笔记。
 
 ### 定向回退（调节而非停用）
 
@@ -383,6 +395,18 @@ vault-loader 内置一套**可选**的效果评估机制：记录每轮召回的
    python3 "$VL/analyze_metrics.py" --runtime all --reset-counts
    python3 "$VL/analyze_metrics.py" --runtime all --purge
    ```
+
+   在当前 Codex 插件根目录执行本地回放。需要已有 Codex v2 指标、盐和索引。
+
+   ```bash
+   python3 skills/vault-loader/scripts/analyze_metrics.py --runtime codex --replay "<知识库根目录>"
+   ```
+
+   Codex 启动项目清单和逐轮粗排清单的摘要最多展示 80 字，保留标题和可安全解析的路径。手动钉住、精排点名与补充仍按 240 字上限渲染。列表中同等证据优先本项目，显式开启的全文仍按原全文判据选择。多字提问只靠“合入、发布、部署、工具”中的单个词命中，且没有四字连续摘要证据时，粗排隐藏该项。这个过滤只作用于展示。
+
+   精排报表按 CLI 版本、请求型号、CLI 明示的回报型号及结果分组。未回报型号或无法安全展示时记为 `unknown`。只统计已并账的精排子进程。连续两次 Codex 网络错误后，下一次符合条件的请求可在五分钟后恢复精排，混合故障沿用三十分钟冷却。调用和字节上限仍生效。
+
+   回放只在本地读取活动和归档会话，用线程、轮次和带盐哈希核对。输出中 `verified` 是可复核轮数，`shown` 是这些轮次原有粗排条目数，`removed` 是按当前索引会被通用词规则过滤的条目数，`empty_after` 是原列表全部被过滤的轮数。未匹配、重复、证据变化分别记作 `unmatched`、`duplicate`、`evidence_gap`。回放只复核历史展示集合，未模拟候选补位或跨轮去重，无法据此计算准确率。
 
    > **从 0.9.0 升上来、且开过 metrics 的话，跑一次 `--reset-counts`。** 0.9.0 的 near-miss 计数把「本会话已注入过、因此被刻意去重」的笔记也算作擦肩而过（作者本机实测：达阈值的 212 篇里 78% 其实已经召回过）。判据在 0.9.1 修好了，但**计数只增不减，改判据只影响此后的累加**——不清掉存量的话，提示会继续指向那些早就成功召回过的笔记。它只删两份可再生的派生数据（`near_miss_counts.json` / `nudge_ts.json`），事件记录与 `--review` 的人工标注一律不碰。
 
