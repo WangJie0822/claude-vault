@@ -1,6 +1,6 @@
 {
   "name": "context-vault",
-  "version": "2.6.1",
+  "version": "2.6.2",
   "description": "Capture and recall a local knowledge vault in Codex.",
   "skills": "./skills/",
   "hooks": "./hooks/codex-hooks.json"

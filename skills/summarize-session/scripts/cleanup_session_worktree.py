@@ -6,7 +6,11 @@ import json
 import os
 import re
 import subprocess
+from calendar import timegm
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from pathlib import Path
+from tempfile import TemporaryFile
 from uuid import uuid4
 
 from _exe_search import which_no_cwd
@@ -54,7 +58,28 @@ def creation_record(repo, ref):
     return int(match[1]), oid, action
 
 
-def inspect(repo, tree, branch, created_after, created_before, initial_tip):
+def registration_birthtime(admin, info, ssh_scope):
+    """获取 Git 登记目录的创建时间。Linux 的目录 ctime 会随 HEAD 日志写入而变。"""
+    if hasattr(info, "st_birthtime_ns"):
+        return info.st_birthtime_ns
+    if ssh_scope is not None:
+        executable = which_no_cwd("stat")
+        if executable is not None:
+            output = subprocess.run(
+                [executable, "-c", "%w", "--", str(admin)],
+                env={**os.environ, "LC_ALL": "C", "TZ": "UTC0"},
+                capture_output=True, encoding="utf-8", timeout=15,
+            )
+            match = re.fullmatch(r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\.(\d{9}) \+0000",
+                                 output.stdout.strip())
+            if output.returncode == 0 and match:
+                seconds = timegm(datetime.strptime(match[1], "%Y-%m-%d %H:%M:%S").timetuple())
+                return seconds * 10**9 + int(match[2])
+    # 不支持高精度 birthtime 时，ctime 变化只会令候选缺少证据。
+    return info.st_ctime_ns
+
+
+def inspect(repo, tree, branch, created_after, created_before, initial_tip, ssh_scope=None):
     """检查单个目标，并冻结用户预览所批准的身份和提交。"""
     canonical(repo)
     canonical(tree)
@@ -96,8 +121,7 @@ def inspect(repo, tree, branch, created_after, created_before, initial_tip):
         raise ValueError("worktree_has_hidden_index_entries")
     stat = admin.stat()
     # reflog 只有秒级时间，另用 Git 登记目录的高精度时间识别同秒重建。
-    # 没有 birthtime 时使用 ctime。登记改动会使 ctime 更新，证据不足则保留。
-    registration_time = getattr(stat, "st_birthtime_ns", stat.st_ctime_ns)
+    registration_time = registration_birthtime(admin, stat, ssh_scope)
     if not created_after <= registration_time <= created_before:
         raise ValueError("registration_time_mismatch")
     tree_start, tree_oid, _ = creation_record(tree, "HEAD")
@@ -125,6 +149,8 @@ def inspect(repo, tree, branch, created_after, created_before, initial_tip):
         "branch_created_at": branch_start, "worktree_created_at": tree_start,
         "initial_tip": tree_oid,
     }
+    if ssh_scope is not None:
+        snapshot["ssh_scope"] = ssh_scope
     return {**snapshot, "fingerprint": hashlib.sha256(
         json.dumps(snapshot, sort_keys=True).encode("utf-8")).hexdigest()}
 
@@ -132,25 +158,29 @@ def inspect(repo, tree, branch, created_after, created_before, initial_tip):
 def remove(repo, tree, branch, preview):
     """重查预览、探测 Windows 目录占用，然后分步移除。"""
     if os.name == "nt":
-        probe = tree.with_name(f".summary-cleanup-{uuid4().hex}")
+        probe = temporary_path(tree, preview, "cleanup")
+        if os.path.lexists(probe):
+            raise ValueError("probe_path_exists")
         tree.rename(probe)
         try:
             probe.rename(tree)
         except OSError as exc:
             return {"status": "partial", "reason": str(exc), "renamed_to": str(probe)}
-    current = inspect(repo, tree, branch, preview["created_after"],
-                      preview["created_before"], preview["initial_tip"])
+    evidence = (preview["created_after"], preview["created_before"],
+                preview["initial_tip"], preview.get("ssh_scope"))
+    current = inspect(repo, tree, branch, *evidence)
     if current["fingerprint"] != preview["fingerprint"]:
         raise ValueError("preview_changed")
     # 移到同一父目录下的唯一临时路径。旧路径上迟到的文件写入不会随工作树删除。
-    holding = tree.with_name(f".summary-remove-{uuid4().hex}")
+    holding = temporary_path(tree, preview, "remove")
+    if os.path.lexists(holding):
+        raise ValueError("holding_path_exists")
     try:
         git(repo, "worktree", "move", "--", str(tree), str(holding), timeout=None)
     except (OSError, subprocess.SubprocessError) as exc:
         return {"status": "partial", "reason": str(exc), "temporary_path": str(holding)}
     try:
-        moved = inspect(repo, holding, branch, preview["created_after"],
-                        preview["created_before"], preview["initial_tip"])
+        moved = inspect(repo, holding, branch, *evidence)
         identity = ("admin", "registration", "ref", "tip", "base", "base_tip")
         if any(moved[key] != preview[key] for key in identity):
             raise ValueError("worktree_changed_during_move")
@@ -208,25 +238,168 @@ def remove(repo, tree, branch, preview):
     return {"status": "removed", "worktree_removed": True, "branch_removed": True}
 
 
-def main():
+def temporary_path(tree, preview, operation):
+    """远端在预览时公布暂存及探测路径，供断线后只读回查。"""
+    suffix = preview["fingerprint"] if "ssh_scope" in preview else uuid4().hex
+    return tree.with_name(f".summary-{operation}-{suffix}")
+
+
+# SSH 仅承载这一固定的隔离入口。会话记录中的命令不会在远端重放。
+_SSH_BOOTSTRAP = """\
+import hashlib
+import json
+import os
+import runpy
+import socket
+import sys
+import tempfile
+import uuid
+from pathlib import Path
+
+if sys.version_info < (3, 9):
+    raise SystemExit('remote_python_requires_3_9')
+with tempfile.TemporaryDirectory(prefix='summary-ssh-') as directory:
+    for name, content in sources.items():
+        (Path(directory) / name).write_text(content, encoding='utf-8')
+    sys.path.insert(0, directory)
+    from _exe_search import harden_exe_search
+    harden_exe_search()
+    node = uuid.getnode()
+    if node & (1 << 40):
+        print(json.dumps({'status': 'kept', 'reason': 'remote_identity_unavailable'}))
+        raise SystemExit(0)
+    identity = [endpoint, socket.gethostname(), node, getattr(os, 'getuid', lambda: None)()]
+    scope = hashlib.sha256(json.dumps(identity).encode('utf-8')).hexdigest()
+    module = runpy.run_path(str(Path(directory) / 'cleanup_session_worktree.py'))
+    exit_code = module['main'](arguments, ssh_scope=scope)
+raise SystemExit(exit_code)
+"""
+_SSH_SOURCES = ("cleanup_session_worktree.py", "_exe_search.py", "git_commit_vault.py", "_fs.py")
+
+
+def run_ssh(command, *, input):
+    """限量接收两个流，防止远端输出挤占本地内存或让管道互相阻塞。"""
+    limit = 64 * 1024
+    # 固定负载先落临时句柄，主线程只等进程，远端不读 stdin 时超时仍生效。
+    with TemporaryFile() as payload, ThreadPoolExecutor(max_workers=2) as readers:
+        payload.write(input.encode("utf-8"))
+        payload.seek(0)
+        with subprocess.Popen(command, stdin=payload, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+            def read(stream):
+                data = stream.read(limit + 1)
+                if len(data) > limit:
+                    process.kill()
+                    raise ValueError("ssh_output_limit_exceeded")
+                return data.decode("utf-8")
+
+            stdout = readers.submit(read, process.stdout)
+            stderr = readers.submit(read, process.stderr)
+            try:
+                code = process.wait(timeout=120)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                raise
+            return subprocess.CompletedProcess(command, code, stdout.result(), stderr.result())
+
+
+def verified_ssh_result(result, returncode, confirmed):
+    """只有清理助手的完整状态可以作为预览或删除回执。"""
+    if not isinstance(result, dict):
+        return False
+    status = result.get("status")
+    if status == "kept":
+        return returncode == 0 and bool(result.get("reason"))
+    fingerprint = result.get("fingerprint")
+    if not isinstance(fingerprint, str) or not re.fullmatch(r"[0-9a-f]{64}", fingerprint):
+        return False
+    if confirmed is None:
+        fields = ("repo", "worktree", "ref", "tip", "base", "base_tip", "ssh_scope", "temporary_path")
+        return status == "eligible" and returncode == 0 and all(
+            isinstance(result.get(field), str) and result[field] for field in fields
+        )
+    if fingerprint != confirmed:
+        return False
+    if status == "partial":
+        return returncode == 1 and bool(result.get("reason"))
+    return (status == "removed" and returncode == 0 and result.get("worktree_removed") is True
+            and result.get("branch_removed") is True)
+
+
+def remote_cleanup(host, port, arguments, confirmed):
+    """在已识别的 SSH 端点运行同版本清理逻辑，仅接受结构化终态。"""
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*@[A-Za-z0-9][A-Za-z0-9.\-]*", host):
+        return {"status": "kept", "reason": "invalid_ssh_destination"}
+    port = 22 if port is None else port
+    if not 1 <= port <= 65535:
+        return {"status": "kept", "reason": "invalid_ssh_port"}
+    executable = which_no_cwd("ssh")
+    if executable is None:
+        return {"status": "kept", "reason": "ssh_unavailable"}
+    directory = Path(__file__).resolve().parent
+    try:
+        sources = {name: (directory / name).read_text(encoding="utf-8") for name in _SSH_SOURCES}
+    except OSError as exc:
+        return {"status": "kept", "reason": "ssh_helper_unavailable", "detail": str(exc)}
+    payload = {"sources": sources, "endpoint": [host, port], "arguments": arguments}
+    # repr 只封装 JSON 字符串，路径和分支不会成为 Python 语句或 SSH 命令的一部分。
+    program = f"import json\nglobals().update(json.loads({json.dumps(payload)!r}))\n" + _SSH_BOOTSTRAP
+    command = [executable, "-T", "-F", "none", "-p", str(port),
+               "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+               "-o", "UpdateHostKeys=no", "-o", "ClearAllForwardings=yes",
+               "-o", "ForwardAgent=no", "-o", "ForwardX11=no", "-o", "ControlPath=none",
+               "-o", "PermitLocalCommand=no", "-o", "ConnectTimeout=10",
+               "--", host, "python3 -I -S -"]
+    try:
+        response = run_ssh(command, input=program)
+        try:
+            result = json.loads(response.stdout)
+        except ValueError:
+            result = None
+        if verified_ssh_result(result, response.returncode, confirmed):
+            return {**result, "ssh_host": host, "ssh_port": port}
+        detail = response.stderr.strip()[:4096]
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        detail = str(exc) if not isinstance(exc, subprocess.TimeoutExpired) else "ssh_timeout"
+    return {"status": "unknown" if confirmed is not None else "kept", "reason": "ssh_result_unverified",
+            "ssh_host": host, "ssh_port": port, "detail": detail}
+
+
+def main(argv=None, *, ssh_scope=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--repo", required=True, type=Path, help="主检出绝对路径")
-    parser.add_argument("--worktree", required=True, type=Path, help="待清理工作树绝对路径")
+    parser.add_argument("--repo", required=True, help="主检出绝对路径")
+    parser.add_argument("--worktree", required=True, help="待清理工作树绝对路径")
     parser.add_argument("--branch", required=True, help="会话新建的本地分支名")
     parser.add_argument("--created-after", required=True, type=int, help="已核验调用开始的 Unix 纳秒")
     parser.add_argument("--created-before", required=True, type=int, help="已核验成功回执的 Unix 纳秒")
     parser.add_argument("--initial-tip", required=True, help="创建成功回执中的 HEAD")
     parser.add_argument("--apply", metavar="FINGERPRINT", help="使用用户确认的预览指纹执行")
-    args = parser.parse_args()
+    if ssh_scope is None:
+        parser.add_argument("--ssh-host", help="已核验的直连 SSH 账号和主机（user@host）")
+        parser.add_argument("--ssh-port", type=int, help="创建时使用的 SSH 端口")
+    args = parser.parse_args(argv)
+    if ssh_scope is None and args.ssh_host is not None:
+        # 以原始字符串重建参数，远端解释自己的路径；本机不调用 Path.resolve()。
+        arguments = [f"--{name.replace('_', '-')}={value}" for name, value in vars(args).items()
+                     if not name.startswith("ssh_") and value is not None]
+        result = remote_cleanup(args.ssh_host, args.ssh_port, arguments, args.apply)
+        print(json.dumps(result))
+        return int(result["status"] in ("partial", "unknown"))
+    if ssh_scope is None and args.ssh_port is not None:
+        parser.error("--ssh-port requires --ssh-host")
+    repo, tree = Path(args.repo), Path(args.worktree)
     try:
-        preview = inspect(args.repo, args.worktree, args.branch, args.created_after,
-                          args.created_before, args.initial_tip)
+        preview = inspect(repo, tree, args.branch, args.created_after,
+                          args.created_before, args.initial_tip, ssh_scope)
         if args.apply is None:
             result = {"status": "eligible", **preview}
+            if ssh_scope is not None:
+                result["temporary_path"] = str(temporary_path(tree, preview, "remove"))
+                if os.name == "nt":
+                    result["probe_path"] = str(temporary_path(tree, preview, "cleanup"))
         elif preview["fingerprint"] != args.apply:
             raise ValueError("preview_changed")
         else:
-            result = {**preview, **remove(args.repo, args.worktree, args.branch, preview)}
+            result = {**preview, **remove(repo, tree, args.branch, preview)}
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         result = {"status": "kept", "reason": str(exc)}
     print(json.dumps(result))

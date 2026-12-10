@@ -1,10 +1,12 @@
 """收尾清理只处理已确认的 Git 工作树，使用临时仓库验证真实删除行为。"""
 
 import json
+import os
 import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -50,7 +52,7 @@ def test_preview_then_delete_only_confirmed_pair(checkout, tmp_path):
     other = tmp_path / "other"
     git(repo, "worktree", "add", "-b", "other-branch", str(other))
     preview = run(checkout)
-    assert preview["status"] == "eligible"
+    assert preview["status"] == "eligible", preview
     assert tree.is_dir()
     result = run(checkout, "--apply", preview["fingerprint"])
     assert result["status"] == "removed"
@@ -169,3 +171,87 @@ def test_ignored_file_during_move_is_restored_with_worktree(checkout, monkeypatc
     assert result["reason"] == "worktree_has_changes_or_extra_files"
     assert (tree / "fixture").read_text(encoding="utf-8") == "late ignored file"
     assert git(repo, "branch", "--list", "session-branch")
+
+
+def test_ssh_preview_and_apply_bind_endpoint(checkout, monkeypatch, capsys):
+    repo, tree, *_ = checkout
+    seen = []
+
+    def ssh(args, *, input):
+        seen.append(args)
+        # 在独立解释器执行 SSH stdin；仓库及 Git 操作使用真实夹具。
+        return subprocess.run([sys.executable, "-I", "-S", "-"],
+                              cwd=repo, timeout=120, input=input, capture_output=True, encoding="utf-8")
+
+    monkeypatch.setattr(cleanup, "run_ssh", ssh)
+    preview = remote(checkout, "tester@device.example", capsys)
+    assert preview["status"] == "eligible", preview.get("detail", preview)
+    assert tree.is_dir()
+    assert "StrictHostKeyChecking=yes" in seen[0]
+    assert seen[0][-1] == "python3 -I -S -"
+    assert str(tree) not in seen[0]
+    assert Path(preview["temporary_path"]).parent == tree.parent
+    if os.name == "nt":
+        assert Path(preview["probe_path"]) == tree.with_name(f'.summary-cleanup-{preview["fingerprint"]}')
+    result = remote(checkout, "tester@other.example", capsys, preview["fingerprint"])
+    assert result.get("reason") == "preview_changed", result
+    assert tree.is_dir()
+    result = remote(checkout, "tester@device.example", capsys, preview["fingerprint"])
+    assert result["status"] == "removed", result.get("detail", result)
+    assert not tree.exists()
+    assert git(repo, "branch", "--list", "session-branch") == ""
+
+
+def remote(checkout, host, capsys, fingerprint=None):
+    repo, tree, after, before, tip = checkout
+    args = ["--repo", str(repo), "--worktree", str(tree), "--branch", "session-branch",
+            "--created-after", str(after), "--created-before", str(before), "--initial-tip", tip,
+            f"--ssh-host={host}"]
+    if fingerprint is not None:
+        args.extend(["--apply", fingerprint])
+    exit_code = cleanup.main(args)
+    result = json.loads(capsys.readouterr().out)
+    assert exit_code == int(result["status"] in ("partial", "unknown"))
+    return result
+
+
+def test_untrusted_destination_is_rejected_before_ssh(checkout, monkeypatch, capsys):
+    monkeypatch.setattr(cleanup, "run_ssh", lambda *a, **k: pytest.fail("unexpected SSH"))
+    assert remote(checkout, "-oProxyCommand=false", capsys)["reason"] == "invalid_ssh_destination"
+
+
+@pytest.mark.parametrize("returncode,stdout", [(255, ""), (0, '{"status":"removed"}')])
+def test_lost_apply_response_has_unknown_outcome_and_is_not_retried(
+    checkout, monkeypatch, capsys, returncode, stdout,
+):
+    calls = []
+
+    def ssh(args, **kwargs):
+        calls.append(args)
+        return subprocess.CompletedProcess(args, returncode, stdout, "")
+
+    monkeypatch.setattr(cleanup, "run_ssh", ssh)
+    assert remote(checkout, "tester@device.example", capsys, "1" * 64)["status"] == "unknown"
+    assert len(calls) == 1
+
+
+def test_remote_linux_registration_preserves_birthtime_nanoseconds(monkeypatch, tmp_path):
+    path = tmp_path / "git worktree registration"
+    monkeypatch.setattr(cleanup, "which_no_cwd", lambda name: f"/usr/bin/{name}")
+
+    def stat_command(args, **kwargs):
+        assert args == ["/usr/bin/stat", "-c", "%w", "--", str(path)]
+        assert kwargs["env"]["TZ"] == "UTC0"
+        return subprocess.CompletedProcess(args, 0, "1970-01-01 00:00:01.123456789 +0000\n", "")
+
+    monkeypatch.setattr(cleanup.subprocess, "run", stat_command)
+    info = SimpleNamespace(st_ctime_ns=4_000_000_000)
+    assert cleanup.registration_birthtime(path, info, "remote") == 1_123_456_789
+    assert cleanup.registration_birthtime(path, info, None) == 4_000_000_000
+
+
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+def test_ssh_transport_stops_oversized_output(stream):
+    cmd = [sys.executable, "-c", f"import sys; sys.{stream}.write('x' * 100000)"]
+    with pytest.raises(ValueError, match="ssh_output_limit_exceeded"):
+        cleanup.run_ssh(cmd, input="")

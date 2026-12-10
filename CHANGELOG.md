@@ -2,6 +2,10 @@
 
 本文件记录 Context Vault（原 claude-vault）的用户可见变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [2.6.2] - 2026-12-10
+
+- `/summarize-session -c` 支持预览并经单独确认清理本会话通过 SSH 创建、且已合入的远程 Git 工作树和分支。预览显示 SSH 端点及待清理对象，执行前重新核对。连接中断时报告结果未知，保留可供只读回查的暂存路径。
+
 ## [2.6.1] - 2026-12-09
 
 - `/summarize-session -c` 在会话总结成功后预览可清理的 Git 工作树和本地分支。只处理本会话通过 `git worktree add -b` 创建并已合入的工作树与分支。使用 `-f -c` 可跳过总结计划确认，实际删除仍需单独确认。
