@@ -2,6 +2,11 @@
 
 本文件记录 Context Vault（原 claude-vault）的用户可见变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [2.7.0] - 2026-12-14
+
+- Codex 多会话面板共用本地端口，按会话独立授权、读写和关闭。
+- 复合提问优先展示同时匹配上下文和其他独立主题的笔记。
+
 ## [2.6.2] - 2026-12-10
 
 - `/summarize-session -c` 支持预览并经单独确认清理本会话通过 SSH 创建、且已合入的远程 Git 工作树和分支。预览显示 SSH 端点及待清理对象，执行前重新核对。连接中断时报告结果未知，保留可供只读回查的暂存路径。

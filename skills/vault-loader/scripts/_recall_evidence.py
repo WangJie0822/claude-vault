@@ -213,6 +213,10 @@ def select_display_candidates(admitted, entries, query_text, prompt_keywords, to
     # 同轮重复命中集合共用证据链；不在会话之间保存查询文本。
     resolve = lru_cache(maxsize=256)(_independent_terms)
     ranked = []
+    # 中文分词把“上下文”拆成两个重叠片段。仅在本轮确有额外主题证据时降低单词命中的展示优先级。
+    context_fragments = {'上下', '下文'}
+    context_only_paths = set()
+    has_context_and_topic = False
     for order, item in enumerate(admitted):
         entry = entries.get(item.path)
         if entry is None:
@@ -220,6 +224,11 @@ def select_display_candidates(admitted, entries, query_text, prompt_keywords, to
         ev = _evidence(entry, query, terms, allow_tag_anchor=True, fields=texts[item.path], resolve=resolve)
         if not ev.anchor or (item.path != fulltext_path and generic_only(ev, query)):
             continue
+        if '上下文' in query and context_fragments <= ev.hits:
+            if ev.hits == context_fragments and ev.phrase_chars <= 3:
+                context_only_paths.add(item.path)
+            elif len(ev.independent) >= 2:
+                has_context_and_topic = True
         info = sum(math.log((n + 1) / (df[w] + 1)) * max(
             4 if i in (0, 3) else 2 if i == 2 else 1
             for i, text in enumerate(texts[item.path]) if _matches(w, text))
@@ -231,6 +240,9 @@ def select_display_candidates(admitted, entries, query_text, prompt_keywords, to
         ranked.append(((int(exact_identifier), ev.phrase_chars, info, len(ev.independent), ev.field_strength,
                         int(topic_hit), int(item.path in project_paths), -order), item))
     ranked.sort(key=lambda x: x[0], reverse=True)
+    if has_context_and_topic and context_only_paths:
+        # 稳定分组，组内沿用原始排序；保留弱匹配作兜底。
+        ranked.sort(key=lambda row: row[1].path in context_only_paths)
     return [item for _, item in ranked]
 
 

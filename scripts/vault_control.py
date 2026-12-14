@@ -5,10 +5,7 @@ import argparse
 import json
 import os
 from pathlib import Path
-import queue
-import subprocess
 import sys
-import threading
 import uuid
 import webbrowser
 
@@ -18,38 +15,22 @@ if str(ROOT) not in sys.path:
 from context_vault import control
 from context_vault.session_source import resolve_current_session
 from context_vault.structured_read import read_note
-from context_vault.panel_launcher import prepare_panel
+from context_vault.panel_launcher import cancel_prepared, prepare_panel
 
 
 def launch_panel(ref, home):
-    attachment = control.attach(ref, home=home)
-    capability = attachment["capability"]
-    flags = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {"start_new_session": True}
-    proc, opened = None, False
+    result = prepare_panel(ref, home)
     try:
-        proc = subprocess.Popen([sys.executable, "-m", "context_vault.panel_server"], cwd=str(ROOT),
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, **flags)
-        proc.stdin.write(json.dumps({"capability": capability, "thread_id": ref.thread_id, "home": str(home)}).encode("utf-8"))
-        proc.stdin.close()
-        ready = queue.Queue()
-        threading.Thread(target=lambda: ready.put(proc.stdout.readline(4096)), daemon=True).start()
-        info = json.loads(ready.get(timeout=15))
-        url = info["url"]
-        if not isinstance(url, str) or not url.startswith("http://127.0.0.1:"):
-            raise ValueError("invalid panel address")
-        opened = webbrowser.open(url + "#" + capability)
-        return {"status": "opened" if opened else "browser_unavailable", "url": url,
-                "thread_id": ref.thread_id, "pid": proc.pid}
+        opened = webbrowser.open(result["url"])
     except Exception:
-        raise ValueError("panel startup failed")
-    finally:
-        if proc is not None and proc.stdout is not None:
-            proc.stdout.close()
-        if not opened:
-            if proc is not None and proc.poll() is None:
-                proc.terminate()
-                proc.wait(timeout=5)
-            control.detach(capability, home=home)
+        cancel_prepared(ref, home, result)
+        raise ValueError("system browser launch failed") from None
+    if not opened:
+        cancel_prepared(ref, home, result)
+    # 终端输出只含可复用的页面地址，一次性票据仅交给本机浏览器。
+    result["url"] = result["url"].rsplit("open/", 1)[0]
+    result["status"] = "opened" if opened else "browser_unavailable"
+    return result
 
 
 def _ids(state, paths):

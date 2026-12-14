@@ -34,6 +34,26 @@ def test_overlapping_bigrams_are_one_evidence_span():
     assert select_display_candidates([decision(e.path)],{e.path:e},'处理方法优化',{'处理','理方','方法','优化'}) == []
 
 
+def test_context_phrase_defers_only_with_corroborating_candidate():
+    from scripts._signal_collect import collect_signal_j_prompt_keywords
+
+    weak = Entry('notes/日志.md', summary='精简子进程上下文')
+    topic = Entry('notes/召回.md', keywords=('上下文',))
+    other = Entry('notes/提问.md', summary='召回规则')
+    entries = {entry.path: entry for entry in (weak, topic, other)}
+
+    def rank(query, candidates):
+        return [item.path for item in select_display_candidates(
+            [decision(entry.path) for entry in candidates], entries, query,
+            collect_signal_j_prompt_keywords(query))]
+
+    query = '项目固定上下文和按提问召回有什么区别？'
+    assert rank(query, [weak, topic, other])[-1] == weak.path
+    # 缺少同时匹配上下文与其他主题的笔记时，保留已有短语排序。
+    assert rank(query, [weak, other]) == [weak.path, other.path]
+    assert rank('上下文', [weak, topic]) == [weak.path, topic.path]
+
+
 def test_explicit_bare_cjk_topic_keeps_existing_relaxed_display():
     e = Entry('notes/crash.md', tags=('崩溃定位',), summary='空指针崩溃排查记录')
     assert select_display_candidates([decision(e.path)], {e.path: e}, '崩溃', {'崩溃'})

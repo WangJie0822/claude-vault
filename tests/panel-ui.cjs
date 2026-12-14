@@ -14,7 +14,7 @@ async function main(){
   if(process.argv[4]==='compact-intent')return compactIntent();
   const source=fs.readFileSync(process.argv[2],'utf8');
   const elements=Object.fromEntries(['message','notes','fields','settings','persist','close','refresh','thread','status','stamp','diagnostic','overview'].map(id=>[id,new Element('div')]));
-  const store=new Map(), requests=[];const location={hash:'#synthetic-panel-cap',pathname:'/'};
+  const store=new Map(), requests=[];const location={hash:'#synthetic-panel-cap',pathname:'/sessions/thread-a/'};
   const effective={coarse_inject:true,fine_rank:true,fine_supplement:true,auto_fulltext:false,
     'user_prompt_submit.max_notes':3,fine_pin_max:2,fine_max_notes:3,fine_model:'vendor/custom-model'};
   let state={epoch:1,queued_revision:2,applied_revision:1,intent:{},items:{one:{path:'notes/test.md',title:'<img onerror=attack()>',kind:'llm_supplement',annotation_id:'annotation-turn-A'}},
@@ -24,7 +24,7 @@ async function main(){
       document:{body,activeElement:null,createElement:tag=>new Element(tag),getElementById:id=>elements[id]||elements.fields.querySelectorAll('input').find(el=>el.id===id)},
       history:{replaceState:()=>{location.hash='';}},sessionStorage:{setItem:(k,v)=>store.set(k,v),getItem:k=>store.get(k),removeItem:k=>store.delete(k)},
       setInterval:()=>1,clearInterval:()=>{},addEventListener:()=>{},
-      fetch:async(path,options)=>{requests.push({path,options});return {ok:true,json:async()=>path==='/api/ops'?{queued_revision:3}:state};}};
+      fetch:async(path,options)=>{requests.push({path,options});return {ok:true,json:async()=>path==='/sessions/thread-a/api/ops'?{queued_revision:3}:state};}};
     vm.runInNewContext(source,context);return context;
   }
   const flush=async()=>{for(let n=0;n<4;n++)await new Promise(resolve=>setImmediate(resolve));};
@@ -36,7 +36,7 @@ async function main(){
   assert.equal(model.tagName,'input');assert.equal(model.type,'text');assert.equal(model.maxLength,128);
   assert.equal(model.value,'vendor/custom-model');model.value='Other/Exact-Codex-Model';
   elements.settings.onsubmit({preventDefault(){}});await flush();
-  const submitted=JSON.parse(requests.find(r=>r.path==='/api/ops').options.body);
+  const submitted=JSON.parse(requests.find(r=>r.path==='/sessions/thread-a/api/ops').options.body);
   assert.equal(submitted.settings.fine_model,'Other/Exact-Codex-Model');
   assert.match(elements.message.textContent,/已排队 revision 3/);
   const texts=elements.notes.querySelectorAll('h3').map(el=>el.textContent);
@@ -49,10 +49,10 @@ async function main(){
   const oldAnnotationButton=elements.notes.querySelectorAll('button').find(el=>el.textContent==='相关');
   state={...state,items:{one:{...state.items.one,annotation_id:'annotation-turn-B'}}};
   await elements.refresh.onclick();oldAnnotationButton.onclick();await flush();
-  const annotationOps=requests.filter(r=>r.path==='/api/ops').map(r=>JSON.parse(r.options.body)).find(op=>op.annotations);
+  const annotationOps=requests.filter(r=>r.path==='/sessions/thread-a/api/ops').map(r=>JSON.parse(r.options.body)).find(op=>op.annotations);
   assert.deepEqual(annotationOps.annotations,[{item:'one',verdict:'relevant',annotation_id:'annotation-turn-A'}]);
   elements.notes.querySelectorAll('button').find(el=>el.textContent==='相关').onclick();await flush();
-  const allAnnotations=requests.filter(r=>r.path==='/api/ops').map(r=>JSON.parse(r.options.body)).filter(op=>op.annotations);
+  const allAnnotations=requests.filter(r=>r.path==='/sessions/thread-a/api/ops').map(r=>JSON.parse(r.options.body)).filter(op=>op.annotations);
   assert.equal(allAnnotations.at(-1).annotations[0].annotation_id,'annotation-turn-B');
   state={...state,queued_revision:3,applied_revision:3};await elements.refresh.onclick();
   assert.equal(elements.status.textContent,'已应用 revision 3');assert.equal(elements.message.textContent,'revision 3 已应用。');
@@ -68,7 +68,7 @@ async function main(){
   assert.deepEqual(start.querySelectorAll('button').map(el=>el.textContent),['手动钉住']);
   const pinned=elements.notes.querySelectorAll('article').find(el=>el.dataset.item==='a');
   pinned.querySelectorAll('button').find(el=>el.textContent==='取消手动钉住').onclick();await flush();
-  assert.deepEqual(JSON.parse(requests.filter(r=>r.path==='/api/ops').at(-1).options.body).pin,['b']);
+  assert.deepEqual(JSON.parse(requests.filter(r=>r.path==='/sessions/thread-a/api/ops').at(-1).options.body).pin,['b']);
   const unknown=elements.fields.querySelectorAll('input').find(el=>el.name==='fine_max_notes');
   assert.equal(unknown.value,'');assert.equal(unknown.disabled,true);
   assert.ok(elements.fields.querySelectorAll('small').some(el=>el.textContent.includes('未知')));
@@ -91,13 +91,13 @@ async function compactIntent(){
   const elements=Object.fromEntries(['message','notes','fields','settings','persist','close','refresh','thread','status','stamp','diagnostic','overview'].map(id=>[id,new Element('div')]));
   const body=new Element('body');body.dataset.thread=state.thread_id;
   const context={console,JSON,Date,Set,Error,Number,Object,Array,crypto:{randomUUID:()=> 'undo-compact-intent'},
-    location:{hash:'#synthetic-capability',pathname:'/'},history:{replaceState(){}},
+    location:{hash:'#synthetic-capability',pathname:'/sessions/thread-a/'},history:{replaceState(){}},
     sessionStorage:{setItem(){},getItem(){return '';},removeItem(){}},
     document:{body,activeElement:null,createElement:tag=>new Element(tag),
       getElementById:id=>elements[id]||elements.fields.querySelectorAll('input').find(el=>el.id===id)},
     setInterval:()=>1,clearInterval(){},addEventListener(){},
     fetch:async(path,options)=>{
-      if(path==='/api/ops'){
+      if(path==='/sessions/thread-a/api/ops'){
         const op=JSON.parse(options.body);operations.push(op);
         const intent={...state.intent};
         for(const key of ['pin','exclude','unpin_llm'])if(key in op){

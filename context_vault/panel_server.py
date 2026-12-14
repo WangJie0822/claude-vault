@@ -25,6 +25,16 @@ class PanelServer(ThreadingHTTPServer):
 
 
 class Handler(BaseHTTPRequestHandler):
+    @property
+    def panel(self):
+        """独立监听器自身保存状态，共享监听器由子类选择本轮会话。"""
+        return self.server
+
+    def close_panel(self):
+        threading.Thread(target=self.server.shutdown, daemon=True).start()
+
+    launch_redirect = "/#"
+
     def log_message(self, *args):
         pass  # URL、凭证及笔记内容不进访问日志。
 
@@ -43,19 +53,36 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _reject_unread(self, status, data):
+        """拒绝带正文的请求前限量限时读弃，避免 Windows 重置连接吞掉响应。"""
+        length = self.headers.get("Content-Length", "")
+        if self.command == "POST" and length.isascii() and length.isdigit():
+            remaining = min(int(length[:9]), MAX_BODY + 1)
+            deadline = time.monotonic() + .5
+            try:
+                while remaining and time.monotonic() < deadline:
+                    self.connection.settimeout(max(.001, deadline - time.monotonic()))
+                    chunk = self.rfile.read1(min(remaining, 16384))
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+            except OSError:
+                pass
+        self._reply(status, data)
+
     def _guard(self, *, authenticated):
         expected = f"127.0.0.1:{self.server.server_address[1]}"
         if self.headers.get("Host") != expected:
-            self._reply(403, {"error": "invalid_host"}); return False
+            self._reject_unread(403, {"error": "invalid_host"}); return False
         origin = self.headers.get("Origin")
         if (origin is not None and origin != "http://" + expected) or (self.command == "POST" and origin is None):
-            self._reply(403, {"error": "invalid_origin"}); return False
+            self._reject_unread(403, {"error": "invalid_origin"}); return False
         if authenticated:
             supplied = self.headers.get("Authorization", "")
-            if not secrets.compare_digest(supplied.encode("utf-8"), ("Bearer " + self.server.capability).encode("utf-8")):
-                self._reply(401, {"error": "unauthorized"}); return False
-            if self.headers.get("X-Context-Vault-Thread") != self.server.thread_id:
-                self._reply(403, {"error": "thread_mismatch"}); return False
+            if not secrets.compare_digest(supplied.encode("utf-8"), ("Bearer " + self.panel.capability).encode("utf-8")):
+                self._reject_unread(401, {"error": "unauthorized"}); return False
+            if self.headers.get("X-Context-Vault-Thread") != self.panel.thread_id:
+                self._reject_unread(403, {"error": "thread_mismatch"}); return False
         return True
 
     def do_GET(self):
@@ -67,29 +94,29 @@ class Handler(BaseHTTPRequestHandler):
             return
         if url.path.startswith("/open/"):
             supplied = url.path[len("/open/"):]
-            with self.server.ticket_lock:
-                valid = (self.server.ticket_digest is not None and not self.server.ticket_used
-                    and time.monotonic() < self.server.ticket_deadline
-                    and secrets.compare_digest(control._digest(supplied), self.server.ticket_digest))
+            with self.panel.ticket_lock:
+                valid = (self.panel.ticket_digest is not None and not self.panel.ticket_used
+                    and time.monotonic() < self.panel.ticket_deadline
+                    and secrets.compare_digest(control._digest(supplied), self.panel.ticket_digest))
                 if not valid:
                     self._reply(410, {"error": "launch_ticket_unavailable"})
                     return
                 # 先检查授权，再消费票据，不能兑换已失效的 capability。
                 try:
-                    control.get_state(self.server.capability, home=self.server.home)
+                    control.get_state(self.panel.capability, home=self.panel.home)
                 except (ValueError, OSError):
                     self._reply(410, {"error": "launch_ticket_unavailable"})
                     return
-                self.server.ticket_used = True
-            self.server.last_activity = time.monotonic()
-            self._reply(303, b"", headers={"Location": "/#" + self.server.capability})
+                self.panel.ticket_used = True
+            self.panel.last_activity = time.monotonic()
+            self._reply(303, b"", headers={"Location": self.launch_redirect + self.panel.capability})
             return
         if url.path == "/api/state":
             try:
-                data = control.get_state(self.server.capability, home=self.server.home)
-                if data["thread_id"] != self.server.thread_id:
+                data = control.get_state(self.panel.capability, home=self.panel.home)
+                if data["thread_id"] != self.panel.thread_id:
                     raise ValueError("thread mismatch")
-                self.server.last_activity = time.monotonic()
+                self.panel.last_activity = time.monotonic()
                 self._reply(200, data)
             except (ValueError, OSError):
                 self._reply(401, {"error": "expired_or_unavailable"})
@@ -102,7 +129,7 @@ class Handler(BaseHTTPRequestHandler):
         filename, mime = assets[url.path]
         data = (ASSETS / filename).read_bytes()
         if filename == "index.html":
-            data = data.replace(b"__THREAD_ID__", html.escape(self.server.thread_id, quote=True).encode("utf-8"))
+            data = data.replace(b"__THREAD_ID__", html.escape(self.panel.thread_id, quote=True).encode("utf-8"))
         self._reply(200, data, mime)
 
     def do_POST(self):
@@ -115,13 +142,7 @@ class Handler(BaseHTTPRequestHandler):
             self._reply(411, {"error": "length_required"}); return
         self.connection.settimeout(3)
         if len(length) > 9 or int(length) > MAX_BODY:
-            # 有界丢弃已发来的小量超限数据，避免 Windows 因未读数据 RST 吞掉 413 响应。
-            self.connection.settimeout(.5)
-            try:
-                self.rfile.read(min(int(length[:9]), MAX_BODY + 1))
-            except OSError:
-                pass
-            self._reply(413, {"error": "body_too_large"}); return
+            self._reject_unread(413, {"error": "body_too_large"}); return
         if self.headers.get("Content-Type", "").split(";", 1)[0] != "application/json":
             self._reply(415, {"error": "json_required"}); return
         try:
@@ -129,13 +150,13 @@ class Handler(BaseHTTPRequestHandler):
             if self.path != "/api/ops":
                 if body != {}:
                     raise ValueError("unexpected close body")
-                control.detach(self.server.capability, home=self.server.home)
+                control.detach(self.panel.capability, home=self.panel.home)
                 self._reply(200, {"status": "detached"})
                 if self.path == "/api/close":
-                    threading.Thread(target=self.server.shutdown, daemon=True).start()
+                    self.close_panel()
                 return
-            result = control.submit_ops(self.server.capability, body, home=self.server.home)
-            self.server.last_activity = time.monotonic()
+            result = control.submit_ops(self.panel.capability, body, home=self.panel.home)
+            self.panel.last_activity = time.monotonic()
             self._reply(200, result)
         except (ValueError, OSError, TypeError) as exc:
             # 协议错误仅包含固定原因；不回显 body、凭证或笔记正文。

@@ -21,7 +21,7 @@ async function api(path, body) {
 async function submit(ops) {
   if(!state||submitting)return;
   submitting=true;
-  try{const result=await api('/api/ops',{epoch:state.epoch,operation_id:crypto.randomUUID(),...ops});
+  try{const result=await api(location.pathname+'api/ops',{epoch:state.epoch,operation_id:crypto.randomUUID(),...ops});
     lastQueued=result.queued_revision;$('message').textContent='已排队 revision '+lastQueued+'，等待下一次提问应用。';await refresh();
   }catch(error){$('message').textContent=error.message;}finally{submitting=false;}
 }
@@ -75,7 +75,7 @@ function renderSettings(){
   for(const b of $('settings').querySelectorAll('button'))b.disabled=!snapshot;
 }
 function settings(){const result={};for(const key of Object.keys(labels)){const input=document.getElementById('setting-'+key);if(input.disabled)continue;if(key==='fine_model'&&!input.value.trim())continue;result[key]=booleans.has(key)?input.checked:key==='fine_model'?input.value.trim():Number(input.value);}return result;}
-async function refresh(){try{state=await api('/api/state');$('thread').textContent='线程 '+thread+' · 上下文 epoch '+state.epoch;
+async function refresh(){try{state=await api(location.pathname+'api/state');$('thread').textContent='线程 '+thread+' · 上下文 epoch '+state.epoch;
   const queued=state.queued_revision||0,applied=state.applied_revision||0;
   $('status').textContent=queued>applied?'待应用 · '+applied+' / '+queued:'已应用 revision '+applied;
   if(state.snapshot?.core?.rejected?.length)$('message').textContent='存在被拒绝的操作，请展开诊断查看原因。';
@@ -93,6 +93,6 @@ async function refresh(){try{state=await api('/api/state');$('thread').textConte
 $('refresh').onclick=refresh;
 $('settings').onsubmit=event=>{event.preventDefault();submit({settings:settings()});};
 $('persist').onclick=()=>{const values=settings();submit({settings:values,persist:Object.keys(values).filter(k=>k!=='fine_model')});};
-$('close').onclick=async()=>{try{await api('/api/close',{});try{sessionStorage.removeItem(storageKey);}catch(_){}$('status').textContent='面板服务已关闭';clearInterval(timer);}catch(error){$('message').textContent=error.message;}};
-addEventListener('pagehide',()=>{if(capability)fetch('/api/detach',{method:'POST',keepalive:true,headers:{Authorization:'Bearer '+capability,'X-Context-Vault-Thread':thread,'Content-Type':'application/json'},body:'{}'}).catch(()=>{});});
+$('close').onclick=async()=>{try{await api(location.pathname+'api/close',{});try{sessionStorage.removeItem(storageKey);}catch(_){}$('status').textContent='当前会话面板已关闭';clearInterval(timer);}catch(error){$('message').textContent=error.message;}};
+addEventListener('pagehide',()=>{if(capability)fetch(location.pathname+'api/detach',{method:'POST',keepalive:true,headers:{Authorization:'Bearer '+capability,'X-Context-Vault-Thread':thread,'Content-Type':'application/json'},body:'{}'}).catch(()=>{});});
 const timer=setInterval(refresh,4000);refresh();

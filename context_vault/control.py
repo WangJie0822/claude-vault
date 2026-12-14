@@ -114,11 +114,11 @@ def _cap_path(capability, home):
     return _path(home, match[1])
 
 
-def _ref_path(ref: SessionRef, home: Path):
+def _ref_path(ref: SessionRef, home: Path, *, codex_home=None):
     if ref.host != "codex" or ref.actor_kind != "main":
         raise ValueError("only verified main Codex threads can attach")
     verified = resolve_current_session(host="codex", context={"thread_id": ref.thread_id,
-        "transcript_path": str(ref.transcript_path), "codex_home": os.environ.get("CODEX_HOME", str(home / ".codex"))}, home=home)
+        "transcript_path": str(ref.transcript_path), "codex_home": codex_home or os.environ.get("CODEX_HOME", str(home / ".codex"))}, home=home)
     if verified.actor_kind != "main":
         raise ValueError("main thread identity required")
     key = _digest(ref.thread_id)[:24]
@@ -147,7 +147,7 @@ def set_panel_base_url(ref: SessionRef, url: str, *, home: Path) -> None:
     from urllib.parse import urlsplit
     parsed = urlsplit(url)
     if (parsed.scheme != "http" or parsed.hostname != "127.0.0.1" or not parsed.port
-            or parsed.netloc != "127.0.0.1:" + str(parsed.port) or parsed.path != "/"
+            or parsed.netloc != "127.0.0.1:" + str(parsed.port) or parsed.path != "/sessions/" + ref.thread_id + "/"
             or parsed.query or parsed.fragment):
         raise ValueError("invalid panel address")
     path = _ref_path(ref, home)
@@ -160,8 +160,8 @@ def set_panel_base_url(ref: SessionRef, url: str, *, home: Path) -> None:
         _write(path, data)
 
 
-def attach(ref: SessionRef, *, home: Path) -> dict:
-    path = _ref_path(ref, home)
+def attach(ref: SessionRef, *, home: Path, codex_home=None) -> dict:
+    path = _ref_path(ref, home, codex_home=codex_home)
     key = _digest(ref.thread_id)[:24]
     capability = key + "." + secrets.token_urlsafe(32)
     with lease_lock(path):

@@ -10,7 +10,7 @@ from pathlib import Path
 import subprocess
 import sys
 from dataclasses import replace
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 import pytest
 
@@ -143,16 +143,36 @@ def test_subagent_source_cannot_use_main_thread_text_controls(env, capsys):
     assert not (home / ".context-vault/state/live").exists()
 
 
-def test_failed_browser_open_detaches_and_does_not_return_capability(env, capsys, monkeypatch):
+def test_failed_browser_open_detaches_and_does_not_return_capability(env, capsys, monkeypatch, request):
     home, _, _ = env
     seen = []
+    popen = subprocess.Popen
+    def track(*args, **kwargs):
+        child = popen(*args, **kwargs)
+        def cleanup():
+            if child.poll() is None:
+                child.terminate()
+            child.wait(timeout=5)
+        request.addfinalizer(cleanup)
+        return child
+    monkeypatch.setattr(subprocess, "Popen", track)
     monkeypatch.setattr(cli.webbrowser, "open", lambda url: seen.append(url) or False)
     rc, result, error = call(capsys, "open")
     assert rc == 0 and result["status"] == "browser_unavailable", error
-    capability = seen[0].split("#", 1)[1]
-    assert capability not in json.dumps(result)
-    path = next((home / ".context-vault/state/live/codex").glob("*.json"))
+    url = urlsplit(seen[0])
+    assert not url.fragment and url.path.startswith("/sessions/thread-a/open/")
+    assert url.path.rsplit("/", 1)[1] not in json.dumps(result)
+    ref = resolve_current_session(host="codex", context={"thread_id": "thread-a"}, home=home)
+    path = control._ref_path(ref, home)
     assert json.loads(path.read_text())["attachment"]["lease_until"] == 0
+    conn = http.client.HTTPConnection(url.hostname, url.port, timeout=5)
+    try:
+        conn.request("GET", url.path)
+        assert conn.getresponse().status in (404, 410)
+    except (ConnectionRefusedError, ConnectionResetError, http.client.RemoteDisconnected):
+        pass  # 最后一个面板关闭后，监听器可先于本次检查退出。
+    finally:
+        conn.close()
 
 
 def seed(env, capsys):
@@ -244,22 +264,33 @@ def test_real_annotation_cli_passes_displayed_turn_identity_to_hook(env, capsys)
 
 def test_open_uses_private_stdin_and_browser_fragment_then_service_closes(env, capsys, monkeypatch):
     urls, commands, processes = [], [], []
-    original = cli.subprocess.Popen
+    original = subprocess.Popen
     def spawn(args, **kwargs):
         commands.append(args)
         process = original(args, **kwargs)
         processes.append(process)
         return process
-    monkeypatch.setattr(cli.subprocess, "Popen", spawn)
+    monkeypatch.setattr(subprocess, "Popen", spawn)
     monkeypatch.setattr(cli.webbrowser, "open", lambda url: urls.append(url) or True)
     rc, result, error = call(capsys, "open")
     assert rc == 0 and result["status"] == "opened", error
-    url = urlsplit(urls[0]); capability = url.fragment
+    url = urlsplit(urls[0])
     try:
+        assert not url.fragment and url.path.startswith("/sessions/thread-a/open/")
+        assert url.path.rsplit("/", 1)[1] not in json.dumps([result, commands])
+        conn = http.client.HTTPConnection(url.hostname, url.port, timeout=5)
+        conn.request("GET", url.path)
+        exchanged = conn.getresponse()
+        assert exchanged.status == 303
+        destination = urlsplit(urljoin(url.geturl(), exchanged.getheader("Location")))
+        capability = destination.fragment
+        assert destination.path == "/sessions/thread-a/"
+        exchanged.read()
+        conn.close()
         assert capability and capability not in json.dumps(result)
         assert capability not in json.dumps(commands)
         conn = http.client.HTTPConnection(url.hostname, url.port, timeout=5)
-        conn.request("POST", "/api/close", "{}", {"Origin": "http://" + url.netloc,
+        conn.request("POST", destination.path + "api/close", "{}", {"Origin": "http://" + url.netloc,
                      "Authorization": "Bearer " + capability, "X-Context-Vault-Thread": "thread-a",
                      "Content-Type": "application/json"})
         response = conn.getresponse()
@@ -267,7 +298,6 @@ def test_open_uses_private_stdin_and_browser_fragment_then_service_closes(env, c
         conn.close()
     finally:
         # 即使断言失败，也只清理本用例启动的服务。
-        control.detach(capability, home=env[0])
         for process in processes:
             try:
                 process.wait(timeout=5)
