@@ -2,6 +2,11 @@
 
 本文件记录 Context Vault（原 claude-vault）的用户可见变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [2.7.1] - 2026-12-14
+
+- `/summarize-session -c` 支持可核验的本机 PowerShell 与直连 SSH 多语句创建记录，恢复已合入工作树的清理预览。
+- 清理预览会列出仍阻塞的 Git 忽略项。移出构建产物后可重新预览，删除工作树和分支仍需单独确认。
+
 ## [2.7.0] - 2026-12-14
 
 - Codex 多会话面板共用本地端口，按会话独立授权、读写和关闭。

@@ -255,3 +255,31 @@ def test_ssh_transport_stops_oversized_output(stream):
     cmd = [sys.executable, "-c", f"import sys; sys.{stream}.write('x' * 100000)"]
     with pytest.raises(ValueError, match="ssh_output_limit_exceeded"):
         cleanup.run_ssh(cmd, input="")
+
+
+def test_preview_reports_ignored_residue_only_for_verified_candidate(checkout):
+    repo, tree, after, before, tip = checkout
+    (repo / ".git" / "info" / "exclude").write_text("target/\n", encoding="utf-8")
+    output = tree / "target"
+    output.mkdir()
+    (output / "classes").write_text("generated", encoding="utf-8")
+    result = run(checkout, "--expected-base", "base")
+    assert result["status"] == "kept"
+    assert result["reason"] == "ignored_worktree_entries"
+    assert result["ignored_paths"] == ["target/"]
+    assert "fingerprint" not in result
+    assert run((repo, tree, after, before, "0000000"))["reason"] == "creation_evidence_mismatch"
+    assert run(checkout, "--expected-base", "other")["reason"] == "unexpected_primary_branch"
+    output.rename(tree.parent / "archived-target")
+    preview = run(checkout, "--expected-base", "base")
+    assert preview["status"] == "eligible"
+    result = run(checkout, "--expected-base", "base", "--apply", preview["fingerprint"])
+    assert result["status"] == "removed"
+    assert (tree.parent / "archived-target" / "classes").is_file()
+
+
+def test_ignored_report_stays_within_ssh_payload_budget():
+    error = cleanup.IgnoredEntries(["中" * 140 + str(i) for i in range(1000)])
+    assert error.count == 1000
+    assert 0 < len(error.paths) < error.count
+    assert len(json.dumps(error.paths)) <= 16 * 1024

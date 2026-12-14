@@ -17,14 +17,29 @@ from _exe_search import which_no_cwd
 from git_commit_vault import _clean_env
 
 
-def git(repo, *args, check=True, timeout=15):
+class IgnoredEntries(ValueError):
+    """归属及合入已核验，但仍有必须由用户处置的忽略项。"""
+
+    def __init__(self, paths):
+        super().__init__("worktree_has_changes_or_extra_files")
+        self.count = len(paths)
+        self.paths = []
+        budget = 16 * 1024
+        for path in paths[:100]:
+            budget -= len(json.dumps(path)) + 2
+            if budget < 0:
+                break
+            self.paths.append(path)
+
+
+def git(repo, *args, check=True, timeout=15, binary=False):
     """按参数数组执行 Git，不继承会重定向仓库的环境变量。"""
     executable = which_no_cwd("git")
     if executable is None:
         raise ValueError("git_unavailable")
     return subprocess.run(
         [executable, "-c", "core.fsmonitor=false", "-C", str(repo), *args],
-        env={**_clean_env(), "GIT_OPTIONAL_LOCKS": "0"}, capture_output=True, encoding="utf-8",
+        env={**_clean_env(), "GIT_OPTIONAL_LOCKS": "0"}, capture_output=True, encoding=None if binary else "utf-8",
         timeout=timeout, check=check,
     )
 
@@ -79,7 +94,7 @@ def registration_birthtime(admin, info, ssh_scope):
     return info.st_ctime_ns
 
 
-def inspect(repo, tree, branch, created_after, created_before, initial_tip, ssh_scope=None):
+def inspect(repo, tree, branch, created_after, created_before, initial_tip, ssh_scope=None, *, expected_base=None):
     """检查单个目标，并冻结用户预览所批准的身份和提交。"""
     canonical(repo)
     canonical(tree)
@@ -110,9 +125,6 @@ def inspect(repo, tree, branch, created_after, created_before, initial_tip, ssh_
         "rebase-merge", "rebase-apply", "sequencer", "BISECT_START",
     )):
         raise ValueError("git_operation_in_progress")
-    if git(tree, "status", "--porcelain=v1", "-z", "--untracked-files=all",
-           "--ignored=matching", "--ignore-submodules=none").stdout:
-        raise ValueError("worktree_has_changes_or_extra_files")
     if any(entry.startswith("160000 ") for entry in
            git(tree, "ls-files", "--stage", "-z").stdout.split("\0")):
         raise ValueError("contains_submodule")
@@ -133,6 +145,8 @@ def inspect(repo, tree, branch, created_after, created_before, initial_tip, ssh_
             or not created_after // 10**9 <= branch_start <= tree_start <= created_before // 10**9):
         raise ValueError("creation_evidence_mismatch")
     base = git(repo, "symbolic-ref", "HEAD").stdout.strip()
+    if expected_base is not None and base != f"refs/heads/{expected_base}":
+        raise ValueError("unexpected_primary_branch")
     base_tip = git(repo, "rev-parse", "--verify", base).stdout.strip()
     tip = git(repo, "rev-parse", "--verify", ref).stdout.strip()
     if tip != row["HEAD"] or git(repo, "merge-base", "--is-ancestor", tip, base_tip,
@@ -141,6 +155,14 @@ def inspect(repo, tree, branch, created_after, created_before, initial_tip, ssh_
     # 无 upstream 时，git branch -d 会以主检出的 HEAD 再次检查可达性。
     if git(repo, "for-each-ref", "--format=%(upstream)", ref).stdout.strip():
         raise ValueError("branch_has_upstream")
+    changes = git(tree, "status", "--porcelain=v1", "-z", "--untracked-files=all",
+                  "--ignored=matching", "--ignore-submodules=none", binary=True).stdout.decode("utf-8")
+    if changes:
+        # 只有归属、合入及 Git 状态均核验后，才列出忽略项供只读预览。
+        entries = changes.rstrip("\0").split("\0")
+        if all(entry.startswith("!! ") for entry in entries):
+            raise IgnoredEntries([entry[3:] for entry in entries])
+        raise ValueError("worktree_has_changes_or_extra_files")
     snapshot = {
         "repo": str(repo), "worktree": str(tree), "ref": ref, "tip": tip,
         "base": base, "base_tip": base_tip, "admin": str(admin),
@@ -372,6 +394,7 @@ def main(argv=None, *, ssh_scope=None):
     parser.add_argument("--created-after", required=True, type=int, help="已核验调用开始的 Unix 纳秒")
     parser.add_argument("--created-before", required=True, type=int, help="已核验成功回执的 Unix 纳秒")
     parser.add_argument("--initial-tip", required=True, help="创建成功回执中的 HEAD")
+    parser.add_argument("--expected-base", help="由调用方核验的主检出基线分支")
     parser.add_argument("--apply", metavar="FINGERPRINT", help="使用用户确认的预览指纹执行")
     if ssh_scope is None:
         parser.add_argument("--ssh-host", help="已核验的直连 SSH 账号和主机（user@host）")
@@ -389,7 +412,7 @@ def main(argv=None, *, ssh_scope=None):
     repo, tree = Path(args.repo), Path(args.worktree)
     try:
         preview = inspect(repo, tree, args.branch, args.created_after,
-                          args.created_before, args.initial_tip, ssh_scope)
+                          args.created_before, args.initial_tip, ssh_scope, expected_base=args.expected_base)
         if args.apply is None:
             result = {"status": "eligible", **preview}
             if ssh_scope is not None:
@@ -400,6 +423,11 @@ def main(argv=None, *, ssh_scope=None):
             raise ValueError("preview_changed")
         else:
             result = {**preview, **remove(repo, tree, args.branch, preview)}
+    except IgnoredEntries as exc:
+        result = {"status": "kept", "reason": str(exc)}
+        if args.apply is None:
+            result.update(reason="ignored_worktree_entries", ignored_paths=exc.paths,
+                          ignored_count=exc.count, ignored_paths_truncated=len(exc.paths) < exc.count)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         result = {"status": "kept", "reason": str(exc)}
     print(json.dumps(result))
