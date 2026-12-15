@@ -6,6 +6,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 from calendar import timegm
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -75,9 +76,13 @@ def creation_record(repo, ref):
 
 def registration_birthtime(admin, info, ssh_scope):
     """获取 Git 登记目录的创建时间。Linux 的目录 ctime 会随 HEAD 日志写入而变。"""
-    if hasattr(info, "st_birthtime_ns"):
-        return info.st_birthtime_ns
-    if ssh_scope is not None:
+    if ssh_scope is None:
+        return getattr(info, "st_birthtime_ns", info.st_ctime_ns)
+    birth = getattr(info, "st_birthtime_ns", None)
+    # Python 3.12 之前的 Windows 将创建时间放在 st_ctime_ns。
+    if birth is None and os.name == "nt" and sys.version_info < (3, 12) and isinstance(info, os.stat_result):
+        birth = info.st_ctime_ns
+    if birth is None:
         executable = which_no_cwd("stat")
         if executable is not None:
             output = subprocess.run(
@@ -89,9 +94,11 @@ def registration_birthtime(admin, info, ssh_scope):
                                  output.stdout.strip())
             if output.returncode == 0 and match:
                 seconds = timegm(datetime.strptime(match[1], "%Y-%m-%d %H:%M:%S").timetuple())
-                return seconds * 10**9 + int(match[2])
-    # 不支持高精度 birthtime 时，ctime 变化只会令候选缺少证据。
-    return info.st_ctime_ns
+                birth = seconds * 10**9 + int(match[2])
+    # SSH 端拒绝缺失或仅精确到秒的时间，不能用可变的元数据时间证明归属。
+    if not isinstance(birth, int) or birth <= 0 or birth % 10**9 == 0:
+        raise ValueError("registration_birthtime_unavailable")
+    return birth
 
 
 def inspect(repo, tree, branch, created_after, created_before, initial_tip, ssh_scope=None, *, expected_base=None):

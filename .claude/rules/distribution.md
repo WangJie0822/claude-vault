@@ -19,6 +19,8 @@ paths:
 
 ## 现行补充
 
+- 恢复根级 AGENTS.md 作为 Codex 的项目指引，共用 CLAUDE.md 及本目录的规则。仅按根文件精确放行，历史移除记录保留。
+
 - Codex 分发入口为 `.codex-plugin/plugin.json`，本地市场为 `.agents/plugins/marketplace.json`（只放行这两个精确文件）。市场 source 指向插件根，不另复制一套 skills；市场不重复 version，以两宿主 manifest 与根版本同步门禁为准。开发探针、会话、凭据与设计文档不得混入产物；安装成功不代表 hook 信任或原生 UI 验收。
 
 - 发布流程的理由（原 CLAUDE.md「发布流程」；发布形态已于 2026-09-29 改为每版一笔 squash）：clone 后可经 `git show <旧commit>:<file>` 取回历史内容，脱敏闸门拦不住，只有推送策略能；四处版本号同步是为了让 `/plugin update` 按版本识别更新，1.2.1 发布时曾漏改 `.codex-plugin/plugin.json`，由 `tests/test_plugin_version_sync.py::test_all_manifests_follow_root_version` 拦下。多笔提交形态下中间提交的树不经过脱敏闸门，这是改为每版一笔 squash 的理由之一。

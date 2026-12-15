@@ -57,6 +57,7 @@ ALLOWED_FILES = frozenset({
     "docs/MIGRATION.md",
     "README.md",
     "CLAUDE.md",
+    "AGENTS.md",
     "CHANGELOG.md",
     ".gitattributes",
     ".gitignore",
@@ -231,7 +232,7 @@ def test_allowlist_rejects_known_non_distributed_paths():
         ".claude/rules/x.md.bak",
         ".codex-plugin/private.json",
         ".agents/plugins/private.json",
-        "AGENTS.md",
+        "docs/AGENTS.md",
     ]
     assert _outside_allowlist(should_be_rejected) == should_be_rejected
     # 反向：真实分发内容必须放行，否则守卫会把正常提交拦成红
@@ -242,7 +243,7 @@ def test_allowlist_rejects_known_non_distributed_paths():
         "skills/vault-loader/scripts/_scorer.py", "commands/vault.md",
         "scripts/x.py", "tests/test_no_corpus_in_repo.py",
         "images/cc_preview.png", "docs/MIGRATION.md",
-        "README.md", "CLAUDE.md", ".gitattributes", ".gitignore", "VERSION",
+        "README.md", "CLAUDE.md", "AGENTS.md", ".gitattributes", ".gitignore", "VERSION",
         ".claude/rules/hooks-runtime.md",
     ]
     assert _outside_allowlist(should_pass) == []
@@ -282,3 +283,13 @@ def test_guard_catches_cjk_named_corpus(tmp_path):
     p = tracked[0]
     assert p.startswith("docs/superpowers/") and p.endswith(".jsonl")
     assert _outside_allowlist(tracked) == tracked
+
+
+def test_codex_guidance_links_to_tracked_rules():
+    """共享规则必须在分发树内，Windows 上也核对路径大小写。"""
+    tracked = set(_tracked_files())
+    assert "AGENTS.md" in tracked
+    guide = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
+    links = set(re.findall(r"\]\(([^)]+)\)", guide))
+    assert {"CLAUDE.md", ".claude/rules/", ".claude/rules/distribution.md"} <= links
+    assert links - {".claude/rules/"} <= tracked

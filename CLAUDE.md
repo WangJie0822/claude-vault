@@ -119,7 +119,7 @@ skill 驱动（`SKILL.md` 即编排逻辑，模式见其参数表），辅以 `s
 
 ## 分发边界（重要）
 
-并非所有目录都随插件分发。**git 跟踪 = 分发源**：`.agents/plugins/marketplace.json`、`.codex-plugin/plugin.json`、`.claude-plugin/`、`context_vault/`、`hooks/`、`skills/`、`commands/`、`scripts/`、`tests/`、`images/`、`docs/MIGRATION.md`、README、CLAUDE.md、`.claude/rules/*.md`（规则正文，仅一层）、CHANGELOG.md、VERSION。
+并非所有目录都随插件分发。**git 跟踪 = 分发源**：`.agents/plugins/marketplace.json`、`.codex-plugin/plugin.json`、`.claude-plugin/`、`context_vault/`、`hooks/`、`skills/`、`commands/`、`scripts/`、`tests/`、`images/`、`docs/MIGRATION.md`、README、CLAUDE.md、AGENTS.md、`.claude/rules/*.md`（规则正文，仅一层）、CHANGELOG.md、VERSION。
 
 **本地开发工具 / 设计文档，被 `.gitignore` 排除、不分发**：
 - `packaging/` —— 作者私有发布工具：`build_plugin.py`（脱敏闸门，见 `.claude/rules/distribution.md`）、`import_assets.py`（从 `~/.claude` 源 allowlist 同步资产到插件目录）。

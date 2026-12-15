@@ -2,6 +2,12 @@
 
 本文件记录 Context Vault（原 claude-vault）的用户可见变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [2.7.2] - 2026-12-15
+
+- 修复 `/summarize-session -c` 无法识别直连 SSH 固定名单循环的问题。支持多仓路径拼接、已核实的远端工作目录和主分支分流，逐仓核对创建回执。
+- SSH 登记缺少高精度创建时间、回执截断位置不明或无法证明连续归属时保留工作树。删除仍需逐项核验并单独确认。
+- 随仓库提供 Codex 项目指引，共用现有项目规则。
+
 ## [2.7.1] - 2026-12-14
 
 - `/summarize-session -c` 支持可核验的本机 PowerShell 与直连 SSH 多语句创建记录，恢复已合入工作树的清理预览。
