@@ -16,6 +16,7 @@ from uuid import uuid4
 
 from _exe_search import which_no_cwd
 from git_commit_vault import _clean_env
+from _ignored_tree import ignored_snapshot, valid_ignored_report
 
 
 class IgnoredEntries(ValueError):
@@ -74,14 +75,16 @@ def creation_record(repo, ref):
     return int(match[1]), oid, action
 
 
-def registration_birthtime(admin, info, ssh_scope):
+def registration_birthtime(admin, info, ssh_scope, *, require_birth=False):
     """获取 Git 登记目录的创建时间。Linux 的目录 ctime 会随 HEAD 日志写入而变。"""
-    if ssh_scope is None:
-        return getattr(info, "st_birthtime_ns", info.st_ctime_ns)
+    if ssh_scope is None and not require_birth:
+        return info.st_birthtime_ns if hasattr(info, "st_birthtime_ns") else info.st_ctime_ns
     birth = getattr(info, "st_birthtime_ns", None)
     # Python 3.12 之前的 Windows 将创建时间放在 st_ctime_ns。
     if birth is None and os.name == "nt" and sys.version_info < (3, 12) and isinstance(info, os.stat_result):
         birth = info.st_ctime_ns
+    if birth is None and sys.platform == "darwin" and hasattr(info, "st_birthtime"):
+        birth = round(info.st_birthtime * 10**9)
     if birth is None:
         executable = which_no_cwd("stat")
         if executable is not None:
@@ -95,13 +98,13 @@ def registration_birthtime(admin, info, ssh_scope):
             if output.returncode == 0 and match:
                 seconds = timegm(datetime.strptime(match[1], "%Y-%m-%d %H:%M:%S").timetuple())
                 birth = seconds * 10**9 + int(match[2])
-    # SSH 端拒绝缺失或仅精确到秒的时间，不能用可变的元数据时间证明归属。
+    # 拒绝缺失或仅精确到秒的时间，不能用可变的元数据时间证明归属。
     if not isinstance(birth, int) or birth <= 0 or birth % 10**9 == 0:
         raise ValueError("registration_birthtime_unavailable")
     return birth
 
 
-def inspect(repo, tree, branch, created_after, created_before, initial_tip, ssh_scope=None, *, expected_base=None):
+def inspect(repo, tree, branch, created_after, created_before, initial_tip, ssh_scope=None, *, expected_base=None, include_ignored=False):
     """检查单个目标，并冻结用户预览所批准的身份和提交。"""
     canonical(repo)
     canonical(tree)
@@ -140,7 +143,9 @@ def inspect(repo, tree, branch, created_after, created_before, initial_tip, ssh_
         raise ValueError("worktree_has_hidden_index_entries")
     stat = admin.stat()
     # reflog 只有秒级时间，另用 Git 登记目录的高精度时间识别同秒重建。
-    registration_time = registration_birthtime(admin, stat, ssh_scope)
+    # -c 也须使用稳定的本机登记出生时间，提交或移位都会改变 Linux 的 ctime。
+    birth_options = {"require_birth": True} if include_ignored and ssh_scope is None else {}
+    registration_time = registration_birthtime(admin, stat, ssh_scope, **birth_options)
     if not created_after <= registration_time <= created_before:
         raise ValueError("registration_time_mismatch")
     tree_start, tree_oid, _ = creation_record(tree, "HEAD")
@@ -162,14 +167,18 @@ def inspect(repo, tree, branch, created_after, created_before, initial_tip, ssh_
     # 无 upstream 时，git branch -d 会以主检出的 HEAD 再次检查可达性。
     if git(repo, "for-each-ref", "--format=%(upstream)", ref).stdout.strip():
         raise ValueError("branch_has_upstream")
-    changes = git(tree, "status", "--porcelain=v1", "-z", "--untracked-files=all",
-                  "--ignored=matching", "--ignore-submodules=none", binary=True).stdout.decode("utf-8")
+    status_args = ("status", "--porcelain=v1", "-z", "--untracked-files=all",
+                   "--ignored=matching", "--ignore-submodules=none")
+    changes = git(tree, *status_args, binary=True).stdout.decode("utf-8")
+    ignored = []
     if changes:
         # 只有归属、合入及 Git 状态均核验后，才列出忽略项供只读预览。
         entries = changes.rstrip("\0").split("\0")
-        if all(entry.startswith("!! ") for entry in entries):
-            raise IgnoredEntries([entry[3:] for entry in entries])
-        raise ValueError("worktree_has_changes_or_extra_files")
+        if not all(entry.startswith("!! ") for entry in entries):
+            raise ValueError("worktree_has_changes_or_extra_files")
+        ignored = [entry[3:] for entry in entries]
+        if not include_ignored:
+            raise IgnoredEntries(ignored)
     snapshot = {
         "repo": str(repo), "worktree": str(tree), "ref": ref, "tip": tip,
         "base": base, "base_tip": base_tip, "admin": str(admin),
@@ -178,6 +187,12 @@ def inspect(repo, tree, branch, created_after, created_before, initial_tip, ssh_
         "branch_created_at": branch_start, "worktree_created_at": tree_start,
         "initial_tip": tree_oid,
     }
+    if include_ignored:
+        # 即便预览为空也绑定启用状态，不能沿用另一种模式的确认。
+        snapshot["ignored"] = ignored_snapshot(tree, ignored)
+        # 遍历中新增的独立忽略根不在初始集合，须复读 Git 清单。
+        if git(tree, *status_args, binary=True).stdout.decode("utf-8") != changes:
+            raise ValueError("worktree_changed_during_scan")
     if ssh_scope is not None:
         snapshot["ssh_scope"] = ssh_scope
     return {**snapshot, "fingerprint": hashlib.sha256(
@@ -197,7 +212,8 @@ def remove(repo, tree, branch, preview):
             return {"status": "partial", "reason": str(exc), "renamed_to": str(probe)}
     evidence = (preview["created_after"], preview["created_before"],
                 preview["initial_tip"], preview.get("ssh_scope"))
-    current = inspect(repo, tree, branch, *evidence)
+    options = {"include_ignored": True} if "ignored" in preview else {}
+    current = inspect(repo, tree, branch, *evidence, **options)
     if current["fingerprint"] != preview["fingerprint"]:
         raise ValueError("preview_changed")
     # 移到同一父目录下的唯一临时路径。旧路径上迟到的文件写入不会随工作树删除。
@@ -209,8 +225,10 @@ def remove(repo, tree, branch, preview):
     except (OSError, subprocess.SubprocessError) as exc:
         return {"status": "partial", "reason": str(exc), "temporary_path": str(holding)}
     try:
-        moved = inspect(repo, holding, branch, *evidence)
+        moved = inspect(repo, holding, branch, *evidence, **options)
         identity = ("admin", "registration", "ref", "tip", "base", "base_tip")
+        if options:
+            identity += ("ignored",)
         if any(moved[key] != preview[key] for key in identity):
             raise ValueError("worktree_changed_during_move")
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
@@ -303,7 +321,7 @@ with tempfile.TemporaryDirectory(prefix='summary-ssh-') as directory:
     exit_code = module['main'](arguments, ssh_scope=scope)
 raise SystemExit(exit_code)
 """
-_SSH_SOURCES = ("cleanup_session_worktree.py", "_exe_search.py", "git_commit_vault.py", "_fs.py")
+_SSH_SOURCES = ("cleanup_session_worktree.py", "_ignored_tree.py", "_exe_search.py", "git_commit_vault.py", "_fs.py")
 
 
 def run_ssh(command, *, input):
@@ -384,7 +402,9 @@ def remote_cleanup(host, port, arguments, confirmed):
             result = json.loads(response.stdout)
         except ValueError:
             result = None
-        if verified_ssh_result(result, response.returncode, confirmed):
+        if (verified_ssh_result(result, response.returncode, confirmed)
+                and (result["status"] != "eligible" or "--include-ignored" not in arguments
+                     or valid_ignored_report(result.get("ignored")))):
             return {**result, "ssh_host": host, "ssh_port": port}
         detail = response.stderr.strip()[:4096]
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
@@ -402,6 +422,7 @@ def main(argv=None, *, ssh_scope=None):
     parser.add_argument("--created-before", required=True, type=int, help="已核验成功回执的 Unix 纳秒")
     parser.add_argument("--initial-tip", required=True, help="创建成功回执中的 HEAD")
     parser.add_argument("--expected-base", help="由调用方核验的主检出基线分支")
+    parser.add_argument("--include-ignored", action="store_true", help="预览并在确认后随工作树永久删除 Git 忽略项")
     parser.add_argument("--apply", metavar="FINGERPRINT", help="使用用户确认的预览指纹执行")
     if ssh_scope is None:
         parser.add_argument("--ssh-host", help="已核验的直连 SSH 账号和主机（user@host）")
@@ -410,7 +431,9 @@ def main(argv=None, *, ssh_scope=None):
     if ssh_scope is None and args.ssh_host is not None:
         # 以原始字符串重建参数，远端解释自己的路径；本机不调用 Path.resolve()。
         arguments = [f"--{name.replace('_', '-')}={value}" for name, value in vars(args).items()
-                     if not name.startswith("ssh_") and value is not None]
+                     if not name.startswith("ssh_") and name != "include_ignored" and value is not None]
+        if args.include_ignored:
+            arguments.append("--include-ignored")
         result = remote_cleanup(args.ssh_host, args.ssh_port, arguments, args.apply)
         print(json.dumps(result))
         return int(result["status"] in ("partial", "unknown"))
@@ -419,7 +442,8 @@ def main(argv=None, *, ssh_scope=None):
     repo, tree = Path(args.repo), Path(args.worktree)
     try:
         preview = inspect(repo, tree, args.branch, args.created_after,
-                          args.created_before, args.initial_tip, ssh_scope, expected_base=args.expected_base)
+                          args.created_before, args.initial_tip, ssh_scope, expected_base=args.expected_base,
+                          include_ignored=args.include_ignored)
         if args.apply is None:
             result = {"status": "eligible", **preview}
             if ssh_scope is not None:

@@ -136,3 +136,71 @@ def test_powershell_read_only_diagnostics_keep_windows_root_and_quoted_text():
               'Get-ChildItem -LiteralPath "D:\\"\nWrite-Output "worktree add completed"')
     receipt = "Preparing worktree (new branch 'codex/topic')\nHEAD is now at abcdef1 initial\n"
     assert creation_from_powershell(script, receipt)["worktree"] == "D:/wt/topic"
+
+
+@pytest.mark.parametrize("order", ["-b task $w", "$w -b task"])
+@pytest.mark.parametrize("status", [True, False])
+def test_local_batch_status_and_options(order, status):
+    script = "$r='D:/repo'; $w='D:/tree with space'; "
+    out = ""
+    if status:
+        script += 'git -C $r status -sb; '
+        out = "## dev...origin/dev [ahead 1]\n M doc.md\n?? AGENTS.md\n"
+    script += f"git -C $r worktree add {order} dev; Get-FileHash AGENTS.md; git config --get core.hooksPath"
+    out += "Preparing worktree (new branch 'task')\nUpdating files: 100% (20/20), done.\nHEAD is now at abcdef1 ok\n"
+    assert creation_from_powershell(script, out) == {
+        "repo": "D:/repo", "branch": "task", "worktree": "D:/tree with space", "initial_tip": "abcdef1"}
+
+
+@pytest.mark.parametrize("prefix,prior,suffix", [
+    ("git -C D:/other status -sb; ", "## dev\n", ""),
+    ("git -C D:/repo status -sb; ", "## dev\nfatal: failed\n", ""),
+    ("git -C D:/repo status -sb; ", "", ""),
+    ("", "## dev\n", ""),
+    ("$HOME='D:/repo'; ", "", ""),
+    ("", "", "; git -C D:/repo worktree remove D:/tree"),
+    ("", "", "; git -C D:/repo worktree add -b two D:/else"),
+    ("", "", "; Write-Output 'HEAD is now at abcdef1'"),
+    ("", "", "; Invoke-Expression $script"),
+    ("", "", "; git -C D:/repo branch -D task"),
+    ("", "", " | Out-Null"),
+    ("", "", "; $w='D:/other'"),
+])
+def test_reject_mismatched_or_unsafe_stage(prefix, prior, suffix):
+    with pytest.raises(ValueError):
+        creation_from_powershell(prefix + "git -C D:/repo worktree add D:/tree -b task dev" + suffix,
+                                 prior + "Preparing worktree (new branch 'task')\nHEAD is now at abcdef1 ok\n")
+
+
+def test_reject_smart_quote_boundary():
+    with pytest.raises(ValueError):
+        creation_from_powershell(
+            "git -C D:/repo worktree add D:/tree -b task; "
+            "rg -n 'x\u2019; git -C D:/repo worktree remove D:/tree; # ' foo",
+            "Preparing worktree (new branch 'task')\nHEAD is now at abc1234 ok")
+
+
+@pytest.mark.parametrize("path", ["D:/tree(1)", "D:/tree,other", "D:/tree{bad}"])
+def test_reject_unquoted_expression_but_accept_literal(path):
+    output = "Preparing worktree (new branch 'task')\nHEAD is now at abcdef1 ok\n"
+    prefix = "git -C D:/repo worktree add "
+    with pytest.raises(ValueError):
+        creation_from_powershell(prefix + path + " -b task dev", output)
+    assert creation_from_powershell(prefix + "'" + path + "' -b task dev", output)["worktree"] == path
+
+
+def test_status_with_truncation_and_multiple_diagnostics():
+    prefix = "Warning: truncated output (original token count: 1234)\nTotal output lines: 100\n\n"
+    status = "## dev\n?? AGENTS.md\n"
+    receipt = "Preparing worktree (new branch 'task')\nHEAD is now at abcdef1 ok\n"
+    script = "git -C D:/repo status -sb; git -C D:/repo worktree add D:/tree -b task dev"
+    for tail in ("git config --get core.hooksPath", "git status -sb"):
+        result = creation_from_powershell(script + "; git branch --show-current; " + tail,
+                                         prefix + status + receipt)
+        assert result["initial_tip"] == "abcdef1"
+    for output in (prefix + prefix + status + receipt, status + prefix + receipt,
+                   prefix + status + "fatal: error\n" + receipt, prefix + status):
+        with pytest.raises(ValueError):
+            creation_from_powershell(script, output)
+    with pytest.raises(ValueError):
+        creation_from_powershell(script + "; git branch --show-current; git branch -D task", status + receipt)

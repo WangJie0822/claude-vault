@@ -2,6 +2,12 @@
 
 本文件记录 Context Vault（原 claude-vault）的用户可见变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [2.7.3] - 2026-12-16
+
+- `/summarize-session -c` 可识别本机 PowerShell 中用分号分隔的固定创建命令、同仓前置 `status -sb` 和工作树路径写在 `-b` 前的形式。
+- 本机和 SSH 清理预览列出 Git 忽略项。确认删除工作树时，这些内容会一起永久删除，不另行备份。受跟踪改动和未忽略的新文件仍阻止删除。预览后或移位期间内容变化时停止。
+- Linux 本机清理使用登记出生时间核对归属，避免后续提交修改元数据时间导致误判。
+
 ## [2.7.2] - 2026-12-15
 
 - 修复 `/summarize-session -c` 无法识别直连 SSH 固定名单循环的问题。支持多仓路径拼接、已核实的远端工作目录和主分支分流，逐仓核对创建回执。

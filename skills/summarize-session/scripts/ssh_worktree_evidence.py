@@ -70,11 +70,6 @@ def creation_result(folder, operands, lines, output, path_parser, *, local=False
     # 原生 Git 的两行回显必须在批次输出开头相邻。失败诊断或后续命令的回显
     # 不能代替创建回执。调用方仍须核对 SSH 身份、阶段终态及时间窗。
     receipt = output.splitlines()
-    if (local and len(receipt) >= 3
-            and re.fullmatch(r"Warning: truncated output \(original token count: [0-9]+\)", receipt[0])
-            and re.fullmatch(r"Total output lines: [0-9]+", receipt[1]) and receipt[2] == ""):
-        # 宿主截断说明不属于 Git 输出，只接受已完整保留的创建回执前缀。
-        receipt = receipt[3:]
     if len(receipt) < 2 or receipt[0] != f"Preparing worktree (new branch '{branch}')":
         raise ValueError("creation_receipt_missing")
     index = 1
@@ -152,37 +147,135 @@ def windows_path(value):
     return path.as_posix()
 
 
-def creation_from_powershell(script, output):
-    """识别开头的字面路径赋值和唯一 Git 创建阶段。"""
-    lines = [line.strip() for line in script.splitlines() if line.strip()]
-    paths = {}
-    index = 0
+def _statements(line):
+    """只分隔引号外的分号。复杂转义、动态命令由调用方拒绝。"""
+    start = 0
+    quote = ""
+    for i, char in enumerate(line):
+        if char in "'\"":
+            if not quote:
+                quote = char
+            elif quote == char:
+                quote = ""
+        elif char == ";" and not quote:
+            if not line[start:i].strip():
+                raise ValueError("ambiguous_creation_stage")
+            yield line[start:i].strip()
+            start = i + 1
+    if quote:
+        raise ValueError("ambiguous_creation_stage")
+    if line[start:].strip():
+        yield line[start:].strip()
+
+
+def _local_path(token, paths):
+    if token.startswith("$"):
+        return windows_path(paths.get(token[1:].lower(), ""))
+    if token[:1] in ("'", '"'):
+        if token[-1] != token[0]:
+            raise ValueError("nonliteral_local_path")
+        token = token[1:-1]
+    elif any(char in token for char in "(){},"):
+        raise ValueError("nonliteral_local_path")
+    return windows_path(token)
+
+
+def _local_receipt(output):
+    """仅在本机原始回执开头消费一次完整宿主截断头。"""
+    receipt = output.splitlines()
+    if (len(receipt) >= 3
+            and re.fullmatch(r"Warning: truncated output \(original token count: [0-9]+\)", receipt[0])
+            and re.fullmatch(r"Total output lines: [0-9]+", receipt[1]) and receipt[2] == ""):
+        # 宿主截断说明不属于 Git 输出，只接受已完整保留的创建回执前缀。
+        receipt = receipt[3:]
+    return "\n".join(receipt)
+
+
+def _consume_status(output):
+    """同仓 status -sb 必须从第一行开始，不能在任意输出中搜索成功串。"""
+    lines = output.splitlines()
+    if not lines or not re.fullmatch(r"## [^\x00-\x1f]+", lines[0]):
+        raise ValueError("missing_status_receipt")
+    i = 1
+    while i < len(lines) and re.fullmatch(r"(?:[ MADRCUT]{2}|\?\?) [^\x00-\x1f]+", lines[i]):
+        i += 1
+    if i == len(lines) or not lines[i].startswith("Preparing worktree "):
+        raise ValueError("unexpected_status_output")
+    return "\n".join(lines[i:])
+
+
+def _read_only_tail(lines):
+    """扩展批次只接受可界定的检查命令，拒绝非字面量、管道执行与额外 Git 操作。"""
     for line in lines:
-        if not line.startswith("$"):
-            break
-        for statement in line.split(";"):
-            assignment = re.fullmatch(r"\$([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([\x27\x22])([^\x27\x22]+)\2",
-                                      statement.strip())
-            if assignment is None:
-                raise ValueError("nonliteral_powershell_assignment")
-            name, value = assignment[1].lower(), assignment[3]
-            if name in paths:
-                raise ValueError("ambiguous_powershell_assignment")
-            paths[name] = value if name == "erroractionpreference" and value == "Stop" else windows_path(value)
-        index += 1
-    if index >= len(lines):
-        raise ValueError("creation_stage_missing")
-    tokens = shlex.split(lines[index], posix=False)
-    if tokens[:2] != ["git", "-C"] or tokens[3:6] != ["worktree", "add", "-b"] or len(tokens) not in (8, 9):
-        raise ValueError("creation_stage_missing")
-    for position in (2, 7):
-        value = tokens[position]
-        if value.startswith("$"):
-            value = paths.get(value[1:].lower(), "")
-        elif value[0] in (chr(34), chr(39)):
-            value = value[1:-1]
-        tokens[position] = windows_path(value)
-    return creation_result(tokens[2], tokens[6:], lines[index + 1:], output, windows_path, local=True)
+        for part in _statements(line):
+            if not re.fullmatch(
+                    r"Get-FileHash +[\w./\\-]+|git config --get [\w.-]+|"
+                    r"git remote -v(?: *\| *ForEach-Object *\{ *\$_ +-replace +"
+                    r"'[^']*', *'[^']*' *\})?|"
+                    r"rg -n '[^']+' [\w./\\-]+(?: *\| *Select-Object -(?:Last|First) \d+)?|"
+                    r"git(?: -C (?:\$[A-Za-z_]\w*|'[^']+'|[\w:/\\.-]+))? "
+                    r"(?:status(?: -sb| --short)?|worktree list(?: --porcelain)?|"
+                    r"rev-parse (?:HEAD|--show-toplevel)|branch --show-current)",
+                    part):
+                raise ValueError("ambiguous_creation_lifecycle")
+
+
+def creation_from_powershell(script, output):
+    """识别唯一创建阶段，支持同一行的固定赋值、同仓状态及两种 -b 顺序。"""
+    lines = [line.strip() for line in script.splitlines() if line.strip()]
+    # PowerShell 也把智能引号当定界符，不能按普通字符吞掉后续语句。
+    if re.search(r"[\u2018-\u201b\u201c-\u201f]", script):
+        raise ValueError("ambiguous_powershell_quote")
+    output = _local_receipt(output)
+    paths = {}
+    status_repo = None
+    extended = False
+    for i, line in enumerate(lines):
+        if chr(96) in line:
+            raise ValueError("ambiguous_creation_stage")
+        statements = list(_statements(line))
+        extended = len(statements) > 1
+        for j, statement in enumerate(statements):
+            if statement.startswith("$"):
+                assignment = re.fullmatch(r"\$([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([\x27\x22])([^\x27\x22]+)\2",
+                                          statement)
+                if not assignment:
+                    raise ValueError("nonliteral_powershell_assignment")
+                name, value = assignment[1].lower(), assignment[3]
+                if name in paths or name in {"home", "host", "pid", "pshome", "pwd", "args", "input",
+                                              "null", "true", "false", "error", "executioncontext"}:
+                    raise ValueError("ambiguous_powershell_assignment")
+                paths[name] = value if name == "erroractionpreference" and value == "Stop" else windows_path(value)
+                continue
+            tokens = shlex.split(statement, posix=False)
+            if tokens[:2] != ["git", "-C"] or len(tokens) < 5:
+                raise ValueError("creation_stage_missing")
+            repo = _local_path(tokens[2], paths)
+            if tokens[3:] == ["status", "-sb"] and status_repo is None:
+                status_repo = repo
+                continue
+            if tokens[3:5] != ["worktree", "add"] or len(tokens) not in (8, 9):
+                raise ValueError("creation_stage_missing")
+            args = tokens[5:]
+            if args[0] == "-b":
+                branch, target = args[1:3]
+            elif args[1] == "-b":
+                target, branch = args[0], args[2]
+                extended = True
+            else:
+                raise ValueError("creation_stage_missing")
+            target = _local_path(target, paths)
+            if status_repo is not None:
+                if status_repo != repo:
+                    raise ValueError("status_repository_mismatch")
+                output = _consume_status(output)
+            suffix = statements[j + 1:] + lines[i + 1:]
+            if extended or status_repo is not None:
+                _read_only_tail(suffix)
+                # 生命周期复核也要看见每条命令的边界。
+                suffix = ["; ".join(suffix)]
+            return creation_result(repo, [branch, target, *args[3:]], suffix, output, windows_path, local=True)
+    raise ValueError("creation_stage_missing")
 
 
 def read_excerpt(path, *, receipt_only=False, receipt_lines=2):

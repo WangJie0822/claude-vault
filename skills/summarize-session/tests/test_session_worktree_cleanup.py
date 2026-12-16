@@ -283,3 +283,248 @@ def test_ignored_report_stays_within_ssh_payload_budget():
     assert error.count == 1000
     assert 0 < len(error.paths) < error.count
     assert len(json.dumps(error.paths)) <= 16 * 1024
+
+
+def ignored_fixture(checkout):
+    repo, tree, *_ = checkout
+    (repo / ".git/info/exclude").write_text("generated/\n", encoding="utf8")
+    sub = tree / "generated" / "nested"
+    sub.mkdir(parents=True)
+    marker = sub / "报告.md"
+    marker.write_bytes(b"alpha")
+    return marker
+
+
+def test_included_ignored_snapshot_and_delete(checkout):
+    marker = ignored_fixture(checkout)
+    preview = run(checkout, "--include-ignored")
+    assert preview["status"] == "eligible"
+    assert preview["ignored"]["paths"] == ["generated/"]
+    assert preview["ignored"]["files"] == 1 and preview["ignored"]["bytes"] == 5
+    assert marker.read_bytes() == b"alpha"
+    assert run(checkout, "--apply", preview["fingerprint"])["status"] == "kept"
+    marker.write_bytes(b"omega")
+    assert run(checkout, "--include-ignored", "--apply", preview["fingerprint"])["reason"] == "preview_changed"
+    preview = run(checkout, "--include-ignored")
+    result = run(checkout, "--include-ignored", "--apply", preview["fingerprint"])
+    assert result["status"] == "removed"
+    assert not checkout[1].exists()
+    assert not git(checkout[0], "branch", "--list", "session-branch")
+
+
+def test_ignored_with_untracked_is_kept(checkout):
+    marker = ignored_fixture(checkout)
+    (checkout[1] / "user.txt").write_bytes(b"keep")
+    assert run(checkout, "--include-ignored")["status"] == "kept"
+    assert marker.exists()
+
+
+@pytest.mark.parametrize("mutation", ["rewrite", "extra", "link"])
+def test_ignored_changes_during_move(checkout, monkeypatch, mutation):
+    repo, tree, after, before, tip = checkout
+    marker = ignored_fixture(checkout)
+    sentinel = repo.parent / "outside"
+    sentinel.write_bytes(b"outside")
+    if mutation == "link":
+        try:
+            (marker.parent / "link").symlink_to(marker)
+        except OSError as exc:
+            pytest.skip(str(exc))
+    preview = cleanup.inspect(repo, tree, "session-branch", after, before, tip, include_ignored=True)
+    original = cleanup.git
+
+    def change(repo, *args, **kwargs):
+        result = original(repo, *args, **kwargs)
+        if args[:2] == ("worktree", "move") and args[-2] == str(tree):
+            moved = Path(args[-1]) / marker.relative_to(tree)
+            if mutation == "link":
+                link = moved.parent / "link"
+                link.unlink()
+                link.symlink_to(sentinel)
+            else:
+                (moved if mutation == "rewrite" else moved.parent / "extra").write_bytes(b"omega")
+        return result
+
+    monkeypatch.setattr(cleanup, "git", change)
+    assert cleanup.remove(repo, tree, "session-branch", preview)["status"] == "kept"
+    assert marker.exists() and sentinel.read_bytes() == b"outside"
+    assert git(repo, "branch", "--list", "session-branch")
+
+
+def test_remote_include_ignored(checkout, monkeypatch, capsys):
+    repo, tree, after, before, tip = checkout
+    marker = ignored_fixture(checkout)
+
+    def transport(command, *, input):
+        return subprocess.run([sys.executable, "-I", "-S", "-"], input=input, cwd=repo,
+                              timeout=120, capture_output=True, encoding="utf8")
+
+    monkeypatch.setattr(cleanup, "run_ssh", transport)
+    args = ["--repo", str(repo), "--worktree", str(tree), "--branch", "session-branch",
+            "--created-after", str(after), "--created-before", str(before), "--initial-tip", tip,
+            "--ssh-host", "tester@device.example", "--include-ignored"]
+    assert cleanup.main(args) == 0
+    preview = json.loads(capsys.readouterr().out)
+    assert preview["status"] == "eligible", preview
+    assert preview["ignored"]["files"] == 1 and marker.is_file()
+    assert cleanup.main(args + ["--apply", preview["fingerprint"]]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "removed"
+    assert not tree.exists()
+
+
+def test_mountinfo_rejects_same_device_mount():
+    from _ignored_tree import check_mount_table
+    root = Path("/sandbox/test here")
+    line = r"45 34 8:1 /source /sandbox/test\040here/cache rw - ext4 /dev/sda rw"
+    with pytest.raises(ValueError, match="mount"):
+        check_mount_table(root, [line])
+    check_mount_table(root, [line.replace("here/cache", "here-other/cache")])
+    with pytest.raises(ValueError, match="mount"):
+        check_mount_table(root, [])
+
+
+def test_included_local_uses_birthtime_after_commit(checkout, monkeypatch):
+    repo, tree, after, before, tip = checkout
+    git(tree, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+        "commit", "--allow-empty", "-m", "after creation")
+    git(repo, "merge", "--ff-only", "session-branch")
+    # 合成 Linux stat 输出，与当前元数据变更时间分离。
+    from datetime import datetime, timezone
+    stamp = (after + before) // 2
+    text = datetime.fromtimestamp(stamp // 10**9, timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    command = cleanup.subprocess.run
+
+    def simulated_stat(args, **kwargs):
+        if args[0] == "fixture-stat":
+            return subprocess.CompletedProcess(args, 0, f"{text}.{stamp % 10**9:09d} +0000\n", "")
+        return command(args, **kwargs)
+
+    monkeypatch.setattr(cleanup.subprocess, "run", simulated_stat)
+    original = cleanup.which_no_cwd
+    monkeypatch.setattr(cleanup, "which_no_cwd", lambda n: "fixture-stat" if n == "stat" else original(n))
+    actual_birth = cleanup.registration_birthtime
+    def linux_birth(admin, info, scope, **kw):
+        return actual_birth(admin, SimpleNamespace(st_ctime_ns=before + 1), scope, **kw)
+    monkeypatch.setattr(cleanup, "registration_birthtime", linux_birth)
+    result = cleanup.inspect(repo, tree, "session-branch", after, before, tip, include_ignored=True)
+    assert result["registration"][2] == stamp
+
+
+def test_include_ignored_invalid_remote_preview(checkout, monkeypatch):
+    repo, tree, after, before, tip = checkout
+    data = cleanup.inspect(repo, tree, "session-branch", after, before, tip, "scope")
+    data.update(status="eligible", temporary_path=str(tree.parent / "stage"))
+    monkeypatch.setattr(cleanup, "which_no_cwd", lambda _: "fixture-ssh")
+    monkeypatch.setattr(cleanup, "run_ssh", lambda *a, **kw:
+                        subprocess.CompletedProcess([], 0, json.dumps(data), ""))
+    result = cleanup.remote_cleanup("tester@device.example", 22, ["--include-ignored"], None)
+    assert result["reason"] == "ssh_result_unverified"
+
+
+def test_manifest_includes_all_entries_and_blocks_oversize(tmp_path):
+    from _ignored_tree import ignored_snapshot
+    names = [f"item-{i}" for i in range(105)]
+    for name in names:
+        (tmp_path / name).write_bytes(b"first")
+    first = ignored_snapshot(tmp_path, names)
+    assert first["count"] == 105 and first["paths"] == names
+    (tmp_path / names[-1]).write_bytes(b"other")
+    assert ignored_snapshot(tmp_path, names)["digest"] != first["digest"]
+    with pytest.raises(ValueError, match="ignored_manifest_too_large"):
+        ignored_snapshot(tmp_path, ["中" * 140 + str(i) for i in range(1000)])
+
+
+def test_cleanup_skill_includes_ignored_without_archive():
+    skill = SCRIPT.parents[1]
+    guide = (skill / "references/ssh-worktree-cleanup.md").read_text(encoding="utf8")
+    assert "--include-ignored" in (skill / "SKILL.md").read_text(encoding="utf8")
+    assert "--include-ignored" in guide and "不备份、不归档" in guide
+    assert "唯一归档目录" not in guide
+
+
+def test_content_snapshot_even_if_same_metadata(tmp_path):
+    from _ignored_tree import ignored_snapshot
+    path = tmp_path / "cache"
+    path.write_bytes(b"first")
+    before = path.stat()
+    snap = ignored_snapshot(tmp_path, ["cache"])
+    path.write_bytes(b"other")
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert path.stat().st_mtime_ns == before.st_mtime_ns
+    assert ignored_snapshot(tmp_path, ["cache"])["digest"] != snap["digest"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows PowerShell 真实创建回执")
+def test_real_powershell_to_ignore_removal(tmp_path, monkeypatch):
+    import shutil
+    from ssh_worktree_evidence import creation_from_powershell
+
+    shell = shutil.which("pwsh") or shutil.which("powershell")
+    assert shell
+    for name in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(name, str(tmp_path))
+    monkeypatch.setenv("LC_ALL", "C")
+    repo, tree = tmp_path / "repo", tmp_path / "linked tree"
+    repo.mkdir()
+    git(repo, "init", "-b", "dev")
+    git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+        "commit", "--allow-empty", "-m", "base")
+    (repo / "AGENTS.md").write_bytes(b"root")
+    (repo / ".git/info/exclude").write_text("ignored/\n", encoding="utf8")
+    quoted = str(repo).replace("'", "''")
+    target = str(tree).replace("'", "''")
+    script = (f"git -C '{quoted}' status -sb; git -C '{quoted}' worktree add '{target}' "
+              "-b test/topic dev; Get-FileHash AGENTS.md")
+    after = time.time_ns()
+    output = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command", script], cwd=repo,
+                            check=True, timeout=60, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    before = time.time_ns()
+    candidate = creation_from_powershell(script, output.stdout.decode("utf8", errors="replace"))
+    assert Path(candidate["worktree"]) == tree and Path(candidate["repo"]) == repo
+    folder = tree / "ignored"
+    folder.mkdir()
+    git(folder, "init", "-b", "main")
+    (folder / "report").write_bytes(b"test")
+    args = ["--repo", candidate["repo"], "--worktree", candidate["worktree"],
+            "--branch", candidate["branch"], "--initial-tip", candidate["initial_tip"],
+            "--created-after", str(after), "--created-before", str(before),
+            "--expected-base", "dev", "--include-ignored"]
+
+    def invoke(*extra):
+        return json.loads(subprocess.run([sys.executable, str(SCRIPT), *args, *extra],
+                          cwd=repo, capture_output=True, check=True, encoding="utf8", timeout=120).stdout)
+
+    preview = invoke()
+    assert preview["status"] == "eligible" and preview["ignored"]["nested_git"] == 1
+    assert invoke("--apply", preview["fingerprint"])["status"] == "removed"
+    assert not tree.exists() and not git(repo, "branch", "--list", "test/topic")
+    assert (repo / "AGENTS.md").read_bytes() == b"root"
+
+
+def test_new_ignored_root_after_status(checkout, monkeypatch):
+    repo, tree, after, before, tip = checkout
+    marker = ignored_fixture(checkout)
+    (repo / ".git/info/exclude").write_text("generated/\nlate.bin\n", encoding="utf8")
+    preview = cleanup.inspect(repo, tree, "session-branch", after, before, tip, include_ignored=True)
+    original = cleanup.git
+
+    def after_status(cwd, *args, **kwargs):
+        result = original(cwd, *args, **kwargs)
+        if args[0] == "status" and cwd != tree:
+            (cwd / "late.bin").write_bytes(b"do not remove")
+        return result
+
+    monkeypatch.setattr(cleanup, "git", after_status)
+    result = cleanup.remove(repo, tree, "session-branch", preview)
+    assert result["status"] == "kept"
+    assert (tree / "late.bin").read_bytes() == b"do not remove"
+    assert marker.is_file() and git(repo, "branch", "--list", "session-branch")
+
+
+def test_ignored_bare_repository_not_silently_removed(checkout):
+    marker = ignored_fixture(checkout)
+    bare = marker.parent / "mirror.git"
+    git(marker.parent, "init", "--bare", str(bare))
+    result = run(checkout, "--include-ignored")
+    assert result["status"] == "kept" and result["reason"] == "ignored_git_repository"
+    assert (bare / "HEAD").is_file()
