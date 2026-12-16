@@ -455,9 +455,9 @@ def test_content_snapshot_even_if_same_metadata(tmp_path):
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows PowerShell 真实创建回执")
-def test_real_powershell_to_ignore_removal(tmp_path, monkeypatch):
+@pytest.mark.parametrize("diagnostics", [False, True], ids=["status", "diagnostics"])
+def test_real_powershell_to_ignore_removal(tmp_path, monkeypatch, diagnostics):
     import shutil
-    from ssh_worktree_evidence import creation_from_powershell
 
     shell = shutil.which("pwsh") or shutil.which("powershell")
     assert shell
@@ -475,11 +475,36 @@ def test_real_powershell_to_ignore_removal(tmp_path, monkeypatch):
     target = str(tree).replace("'", "''")
     script = (f"git -C '{quoted}' status -sb; git -C '{quoted}' worktree add '{target}' "
               "-b test/topic dev; Get-FileHash AGENTS.md")
+    if diagnostics:
+        # 在隔离仓执行固定诊断，不读取历史脚本，也不连接远端。
+        git(repo, "remote", "add", "sample", ".")
+        git(repo, "config", "core.hooksPath", ".git/hooks")
+        (repo / "test_demo.py").write_bytes(b"# example\n")
+        git(repo, "add", "test_demo.py")
+        git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+            "commit", "-m", "fixture")
+        script = (f"git -C '{quoted}' worktree add -b test/topic '{target}' dev; "
+                  "Get-Content AGENTS.md -First 57; "
+                  "git ls-files '*test_*.py' | ForEach-Object {$_ -replace '/tests/.*','/tests' "
+                  "-replace '^tests/.*','tests'} | Group-Object | Select-Object Name,Count; "
+                  "Get-Content test_demo.py | Select-String '^#'; "
+                  "git config --get core.hooksPath; git remote get-url sample")
     after = time.time_ns()
     output = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command", script], cwd=repo,
                             check=True, timeout=60, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     before = time.time_ns()
-    candidate = creation_from_powershell(script, output.stdout.decode("utf8", errors="replace"))
+    if diagnostics:
+        # PowerShell 会按先到的 Name/Count 表格渲染后面的匹配对象，不能依赖其正文可见。
+        for marker in (b"root", b"test_demo.py", b".git/hooks", b"\n.\n"):
+            assert marker in output.stdout.replace(b"\r\n", b"\n"), output.stdout
+    source, receipt = tmp_path / "batch.ps1", tmp_path / "output.txt"
+    source.write_bytes(script.encode())
+    receipt.write_bytes(output.stdout)
+    evidence = SCRIPT.with_name("ssh_worktree_evidence.py")
+    candidate = json.loads(subprocess.run(
+        [sys.executable, str(evidence), "--local-powershell", "--script-file", str(source),
+         "--output-file", str(receipt)], cwd=repo, capture_output=True, timeout=30).stdout)
+    assert candidate["status"] == "candidate", candidate
     assert Path(candidate["worktree"]) == tree and Path(candidate["repo"]) == repo
     folder = tree / "ignored"
     folder.mkdir()
@@ -496,6 +521,8 @@ def test_real_powershell_to_ignore_removal(tmp_path, monkeypatch):
 
     preview = invoke()
     assert preview["status"] == "eligible" and preview["ignored"]["nested_git"] == 1
+    assert invoke("--apply", "0" * 64)["reason"] == "preview_changed"
+    assert tree.is_dir()
     assert invoke("--apply", preview["fingerprint"])["status"] == "removed"
     assert not tree.exists() and not git(repo, "branch", "--list", "test/topic")
     assert (repo / "AGENTS.md").read_bytes() == b"root"

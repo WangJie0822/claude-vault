@@ -119,6 +119,10 @@ def creation_from_batch(script, output):
     return creation_result(folder, tokens[4:], lines, output, literal_path)
 
 
+# Windows Git 可用裸 CR 原地刷新签出进度，只有完整进度行享受这一例外。
+_CHECKOUT_PROGRESS = re.compile(r"Updating files: *[0-9]{1,3}% \([0-9]+/[0-9]+\)(?:, done\.)?")
+
+
 def creation_result(folder, operands, lines, output, path_parser, *, local=False):
     """与本机路径共用 Git 参数和原生成功回执判据。"""
     branch, checkout = operands[:2]
@@ -150,8 +154,7 @@ def creation_result(folder, operands, lines, output, path_parser, *, local=False
         raise ValueError("creation_receipt_missing")
     index = 1
     if local:
-        while index < len(receipt) and re.fullmatch(
-                r"Updating files: *[0-9]{1,3}% \([0-9]+/[0-9]+\)(?:, done\.)?", receipt[index]):
+        while index < len(receipt) and _CHECKOUT_PROGRESS.fullmatch(receipt[index]):
             index += 1
     head = (re.fullmatch(r"HEAD is now at ([0-9a-f]{7,64})(?: .*)?", receipt[index])
             if index < len(receipt) else None)
@@ -258,7 +261,14 @@ def _local_path(token, paths):
 
 def _local_receipt(output):
     """仅在本机原始回执开头消费一次完整宿主截断头。"""
-    receipt = output.splitlines()
+    # 保留分隔符直至核对，避免 splitlines 把 Unicode 分隔符等当作 Git 回执行界。
+    receipt = []
+    for line in output.splitlines(keepends=True):
+        if line.endswith("\r") and not _CHECKOUT_PROGRESS.fullmatch(line[:-1]):
+            raise ValueError("invalid_evidence_line")
+        if line.endswith(("\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029")):
+            raise ValueError("invalid_evidence_line")
+        receipt.append(line.rstrip("\r\n"))
     if (len(receipt) >= 3
             and re.fullmatch(r"Warning: truncated output \(original token count: [0-9]+\)", receipt[0])
             and re.fullmatch(r"Total output lines: [0-9]+", receipt[1]) and receipt[2] == ""):
@@ -280,12 +290,29 @@ def _consume_status(output):
     return "\n".join(lines[i:])
 
 
+# 只识别固定参数位置，不执行 PowerShell，也不把历史记录中的模式交给正则引擎。
+# 排除选项、变量、提供程序路径及相对路径中的上级目录。允许 .cache 等目录。
+_PS_FILE = r"(?:[A-Za-z]:[/\\])?\.?[\w][\w.-]*(?:[/\\]\.?\w[\w.-]*)*"
+_PS_FILE_CHECK = re.compile(
+    rf"Get-Content +{_PS_FILE}(?: +-First +[1-9][0-9]{{0,8}}| *\| *Select-String +'\^?[\w#./-]+')"
+)
+# 仅允许对当前管道元素做两次字面指定的路径替换，并按固定列汇总。
+_PS_REPLACE = r" +-replace +'\^?[\w./*-]+', *'[\w./-]+'"
+_PS_FILE_COUNTS = re.compile(
+    r"git ls-files +'[\w*][\w.*-]*' *\| *ForEach-Object *\{ *\$_"
+    rf"{_PS_REPLACE}{_PS_REPLACE} *\}} *\| *Group-Object *\| *Select-Object +Name,Count"
+)
+
+
 def _read_only_tail(lines):
     """扩展批次只接受可界定的检查命令，拒绝非字面量、管道执行与额外 Git 操作。"""
     for line in lines:
         for part in _statements(line):
+            if _PS_FILE_CHECK.fullmatch(part) or _PS_FILE_COUNTS.fullmatch(part):
+                continue
             if not re.fullmatch(
                     r"Get-FileHash +[\w./\\-]+|git config --get [\w.-]+|"
+                    r"git remote get-url [A-Za-z0-9_][A-Za-z0-9_.-]*|"
                     r"git remote -v(?: *\| *ForEach-Object *\{ *\$_ +-replace +"
                     r"'[^']*', *'[^']*' *\})?|"
                     r"rg -n '[^']+' [\w./\\-]+(?: *\| *Select-Object -(?:Last|First) \d+)?|"
@@ -298,7 +325,8 @@ def _read_only_tail(lines):
 
 def creation_from_powershell(script, output):
     """识别唯一创建阶段，支持同一行的固定赋值、同仓状态及两种 -b 顺序。"""
-    lines = [line.strip() for line in script.splitlines() if line.strip()]
+    # 在 strip 前校验脚本行界。Git 进度回显另行处理，允许其使用回车刷新。
+    lines = [line.strip() for line in _strict_lines(script) if line.strip()]
     # PowerShell 也把智能引号当定界符，不能按普通字符吞掉后续语句。
     if re.search(r"[\u2018-\u201b\u201c-\u201f]", script):
         raise ValueError("ambiguous_powershell_quote")
@@ -382,9 +410,9 @@ def main():
     args = parser.parse_args()
     try:
         extract = creation_from_powershell if args.local_powershell else creation_from_batch
-        script = read_excerpt(args.script_file, raw_lines=not args.local_powershell)
+        script = read_excerpt(args.script_file, raw_lines=True)
         chain = not args.local_powershell and _is_chain(script)
-        output = read_excerpt(args.output_file, receipt_only=not chain, raw_lines=chain,
+        output = read_excerpt(args.output_file, receipt_only=not chain, raw_lines=chain or args.local_powershell,
                               receipt_lines=256 if args.local_powershell else 2)
         result = extract(script, output)
     except (OSError, ValueError) as exc:

@@ -7,6 +7,7 @@
 - 从精确主会话只读配对同一工具的调用与输出。Codex 外层包装多个工具调用时，要绑定到产生 Git 回执的那个内层进程，不能拿其他输出的退出码或时间。
 - 接受唯一的字面 `git -C <仓库> worktree add -b <分支> <工作树> [起点]`，也接受 `worktree add <工作树> -b <分支> [起点]`。可用换行或引号外分号分隔，前面可有不重复的盘符绝对路径赋值、`$ErrorActionPreference='Stop'` 和一次同仓 `git -C <仓库> status -sb`。只用能核实赋值成功的普通路径变量。插值、动态执行、条件创建、变量重定义或多次创建均保留。
 - 有前置 status 时只消费开头的分支及文件状态行。新增的同一行批次、路径在前和前置状态模式只接受受限的后置只读检查，例如 Get-FileHash、git config --get、git remote -v 和字面 rg 查询。原独占行的 -b 前置模式允许后续合入或提交。任何模式都须另核实后续没有改变登记归属。不得删除诊断行、重排参数或从不同进程拼装成功回执。
+- 上述受限尾部还可包含 `Get-Content <文件> -First 57`、`Get-Content <文件> | Select-String '^#'` 和 `git remote get-url origin`。使用简单相对路径或盘符绝对路径、无选项前缀的固定远端名。文件统计只识别固定的 `git ls-files '*test_*.py' | ForEach-Object {$_ -replace '/tests/.*','/tests' -replace '^tests/.*','tests'} | Group-Object | Select-Object Name,Count` 结构，允许受限的单引号通配和路径替换字面量。不得执行脚本块或从文件内容、远端地址等后续输出补造回执。PowerShell 脚本只接受 LF 或 CRLF 行界，用空格分隔参数，制表符、孤立回车和异常分隔符均保留该批次；Git 回显的进度刷新另行处理。
 - 将已配对的内层 PowerShell 文本与原始合并输出前缀存为两个临时文件，运行 `python3 <scripts>/ssh_worktree_evidence.py --local-powershell --script-file <脚本> --output-file <输出>`。只识别完整的 Git 分支准备行、可选的 Windows 更新进度和初始 HEAD 回执。允许宿主附加确切的截断说明，但回执缺失、在 HEAD 前出现失败诊断、候选身份不明确时保留。
 - 以实际创建命令和输出的原始高精度时间构造范围。使用整批调用的时间范围前，须从成对记录独立核对当中的后续阶段没有替换或重新创建该工作树和分支，不能只靠时间范围内出现同一路径。预览传给 `cleanup_session_worktree.py`，保留主检出和工作树的真实绝对路径、基线、初始 SHA 和创建时间。不要把发现候选视为已获得清理授权。占用、待归集和忽略项检查与下文相同。
 
