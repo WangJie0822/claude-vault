@@ -2,6 +2,11 @@
 
 本文件记录 Context Vault（原 claude-vault）的用户可见变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [2.7.4] - 2026-12-16
+
+- `/summarize-session -c` 支持识别 SSH 单行批次中带固定只读检查的工作树创建命令。创建后须用 `&&` 串联同一工作树的 `git status -sb`，并核对完整起点、分支及原始输出。
+- 并行调用无法唯一配对、回执不完整或存在未识别的连接诊断时保留工作树。删除仍需单独确认。
+
 ## [2.7.3] - 2026-12-16
 
 - `/summarize-session -c` 可识别本机 PowerShell 中用分号分隔的固定创建命令、同仓前置 `status -sb` 和工作树路径写在 `-b` 前的形式。

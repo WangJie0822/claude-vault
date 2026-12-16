@@ -21,8 +21,84 @@ def stage_tokens(line):
     return shlex.split(line)
 
 
+# 只接受无展开、无选项歧义的单行字面命令。过滤表达式仅作数据，不编译为正则。
+_PATH = r"/[A-Za-z0-9_./-]+"
+_FILTER = r"'[A-Za-z0-9_.|-]+'"
+_CHAIN = re.compile(
+    rf"git -C (?P<repo>{_PATH}) worktree add -b (?P<branch>[A-Za-z0-9_./-]+) "
+    rf"(?P<tree>{_PATH}) (?P<tip>[0-9a-f]{{40}}|[0-9a-f]{{64}}) "
+    r"&& git -C (?P=tree) status -sb"
+)
+
+
+def _strict_lines(text):
+    """保留真实行界。孤立 CR、终端控制符和 Unicode 分隔符均不能制造新回执。"""
+    text = text.replace("\r\n", "\n")
+    if re.search(r"[\x00-\x09\x0b-\x1f\x7f-\x9f\u2028\u2029]", text):
+        raise ValueError("invalid_evidence_line")
+    return text.removesuffix("\n").split("\n")
+
+
+def _mount_rows(rows):
+    """消费 findmnt -T 的表头和单行挂载信息。"""
+    if (len(rows) < 2 or not re.fullmatch(r"TARGET +SOURCE +FSTYPE +OPTIONS", rows[0])
+            or not re.fullmatch(r"/\S* +\S+ +[\w.-]+ +\S+", rows[1])):
+        raise ValueError("unexpected_mount_output")
+    return rows[2:]
+
+
+def _creation_from_chain(script, output):
+    """按固定顺序消费诊断、创建和状态，拒绝跳行搜索和失败后回落。"""
+    lines = _strict_lines(script)
+    if len(lines) != 1:
+        raise ValueError("ambiguous_creation_stage")
+    parts = [part.strip(" ") for part in lines[0].split(";")]
+    rows = _strict_lines(output)
+    if re.fullmatch(rf"findmnt -T {_PATH}", parts[0]) and len(parts) > 1:
+        parts.pop(0)
+        rows = _mount_rows(rows)
+    # ls 只能贡献简单文件名，镜像列表只能贡献带标签的单列名称。
+    # 两者均不得吞掉含空格的 Git 行、宿主截断头或失败诊断。
+    for limit, max_rows, command, pattern in (
+        (2, None, rf"ls {_PATH}(?: *\| *grep -Ei? {_FILTER})?", r"[A-Za-z0-9_.+-]+"),
+        (1, 10, r"docker images --format '\{\{\.Repository\}\}:\{\{\.Tag\}\}'"
+         rf" *\| *grep -Ei? {_FILTER} *\| *head", r"[A-Za-z0-9_./:-]+:[A-Za-z0-9_.-]+"),
+    ):
+        for _ in range(limit):
+            if len(parts) < 2 or not re.fullmatch(command, parts[0]):
+                break
+            parts.pop(0)
+            count = 0
+            while count < len(rows) and re.fullmatch(pattern, rows[count]):
+                count += 1
+            if max_rows is not None and count > max_rows:
+                raise ValueError("unexpected_image_output")
+            rows = rows[count:]
+    match = _CHAIN.fullmatch(parts[0])
+    if not match:
+        raise ValueError("ambiguous_creation_stage")
+    repo, branch, tree, tip = match.groups()
+    if parts[1:] not in ([], [f"findmnt -T {tree}"]):
+        raise ValueError("ambiguous_creation_lifecycle")
+    item = creation_result(literal_path(repo), [branch, tree, tip], [], "\n".join(rows[:2]), literal_path)
+    if not tip.startswith(item["initial_tip"]) or rows[2:3] != ["## " + branch]:
+        raise ValueError("creation_status_mismatch")
+    tail = _mount_rows(rows[3:]) if len(parts) == 2 else rows[3:]
+    if tail:
+        raise ValueError("unexpected_creation_output")
+    # 让清理助手用完整起点核对两份 reflog，避免仅凭相同缩写命中。
+    return dict(item, initial_tip=tip)
+
+
+def _is_chain(script):
+    """只分流首行串联创建。旧批次后续诊断里的 && 不改变读取契约。"""
+    return "&&" in script.lstrip().partition("\n")[0]
+
+
 def creation_from_batch(script, output):
-    """只从第一段 Git 输出提取归属线索，实际登记与时间由清理助手验证。"""
+    """从固定批次提取线索，实际登记与时间由清理助手验证。"""
+    if _is_chain(script):
+        return _creation_from_chain(script, output)
     lines = [line.strip() for line in script.splitlines() if line.strip()]
     if lines and lines[0] in {"set -e", "set -eu", "set -euo pipefail"}:
         lines.pop(0)
@@ -278,8 +354,8 @@ def creation_from_powershell(script, output):
     raise ValueError("creation_stage_missing")
 
 
-def read_excerpt(path, *, receipt_only=False, receipt_lines=2):
-    with Path(path).open(encoding="utf-8") as stream:
+def read_excerpt(path, *, receipt_only=False, receipt_lines=2, raw_lines=False):
+    with Path(path).open(encoding="utf-8", newline="" if raw_lines else None) as stream:
         limit = 64 * 1024
         if receipt_only:
             # 只读有界前缀。Windows 签出可能在 Git HEAD 回执前打印进度。
@@ -306,9 +382,11 @@ def main():
     args = parser.parse_args()
     try:
         extract = creation_from_powershell if args.local_powershell else creation_from_batch
-        output = read_excerpt(args.output_file, receipt_only=True,
+        script = read_excerpt(args.script_file, raw_lines=not args.local_powershell)
+        chain = not args.local_powershell and _is_chain(script)
+        output = read_excerpt(args.output_file, receipt_only=not chain, raw_lines=chain,
                               receipt_lines=256 if args.local_powershell else 2)
-        result = extract(read_excerpt(args.script_file), output)
+        result = extract(script, output)
     except (OSError, ValueError) as exc:
         print(json.dumps({"status": "kept", "reason": str(exc)}))
         return 1

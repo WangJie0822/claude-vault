@@ -10,6 +10,72 @@ import pytest
 from ssh_worktree_evidence import creation_from_batch, creation_from_powershell, read_excerpt
 
 
+# 只作数据。模拟已静态还原的独立 SSH 输入与输出块，不能执行样本。
+TIP = "abc1234" + "0" * 33
+CHECKS = ("findmnt -T /srv/cache; ls /opt; ls /srv |grep -Ei 'build|cache'; "
+          "docker images --format '{{.Repository}}:{{.Tag}}'|grep -E 'build|jdk'|head; ")
+ADD = f"git -C /srv/r worktree add -b topic /srv/w {TIP} && git -C /srv/w status -sb"
+MOUNT = "TARGET SOURCE FSTYPE OPTIONS\n/srv /dev/test[/cache] xfs rw,noatime\n"
+GIT_OUTPUT = "Preparing worktree (new branch 'topic')\nHEAD is now at abc1234 初始\n## topic\n"
+SCRIPT = CHECKS + ADD + "; findmnt -T /srv/w"
+OUTPUT = MOUNT + "tools\nbuild\nlocal/build:jdk\n" + GIT_OUTPUT + MOUNT
+
+
+def evidence_cli(tmp_path, script, output):
+    helper = Path(__file__).resolve().parents[1] / "scripts" / "ssh_worktree_evidence.py"
+    src, log = tmp_path / "batch", tmp_path / "receipt"
+    src.write_bytes(script.encode())
+    log.write_bytes(output.encode())
+    result = subprocess.run([sys.executable, str(helper), "--script-file", str(src),
+                             "--output-file", str(log)], capture_output=True, timeout=15)
+    data = json.loads(result.stdout)
+    assert result.returncode == (0 if data["status"] == "candidate" else 1)
+    return data
+
+
+def test_chain_reads_entire_block_and_preserves_full_tip(tmp_path):
+    expected = dict(status="candidate", repo="/srv/r", worktree="/srv/w", branch="topic", initial_tip=TIP)
+    assert evidence_cli(tmp_path, SCRIPT + "\r\n", OUTPUT.replace("\n", "\r\n")) == expected
+    assert evidence_cli(tmp_path, ADD, GIT_OUTPUT) == expected
+    assert evidence_cli(tmp_path, ADD.split(" &&")[0], GIT_OUTPUT + "x" * 70000)["initial_tip"] == "abc1234"
+
+
+@pytest.mark.parametrize("script,output", [
+    (SCRIPT.replace("/srv/w", "$dest"), OUTPUT),
+    (SCRIPT.replace("&&", "||"), OUTPUT),
+    (SCRIPT.replace("/srv/w status", "/srv/x status"), OUTPUT),
+    (SCRIPT.replace("ls /opt", "echo tools"), OUTPUT),
+    (SCRIPT.replace("ls /opt", "ls /opt > /tmp/log"), OUTPUT),
+    (SCRIPT + "; " + ADD, OUTPUT),
+    (SCRIPT + "; git worktree prune", OUTPUT),
+    (SCRIPT.replace(TIP, "abc1234"), OUTPUT),
+    (SCRIPT.replace(TIP, "f" * 40), OUTPUT),
+    (SCRIPT, OUTPUT.replace("## topic", "## other")),
+    (SCRIPT, OUTPUT.replace("tools", "fatal: failed")),
+    (SCRIPT, OUTPUT.replace("tools", GIT_OUTPUT)),
+    (SCRIPT, OUTPUT.replace("HEAD is", "fatal: failed\nHEAD is")),
+    (SCRIPT, OUTPUT.replace("## topic\n", "")),
+    (SCRIPT, OUTPUT + "close - IO is still pending on closed socket.\n"),
+    (SCRIPT, OUTPUT.replace("tools", "x" * 70000)),
+    (SCRIPT, OUTPUT.replace("tools\n", "tools\r")),
+    (SCRIPT, OUTPUT.replace("tools\n", "tools\u2028")),
+    (SCRIPT.replace("; ls", ";\rls"), OUTPUT),
+    (ADD, "unrelated\n" + GIT_OUTPUT),
+    (ADD, GIT_OUTPUT + "fatal: failed\n"),
+    (SCRIPT, OUTPUT.replace("local/build:jdk\n", "local/build:jdk\n" * 11)),
+    (SCRIPT, OUTPUT.replace("TARGET", "TRUNCATED")),
+    (SCRIPT, OUTPUT.replace("tools", "tools\x1b[0m")),
+    (SCRIPT, OUTPUT.replace("topic')", "other')")),
+    (SCRIPT, OUTPUT.replace("## topic\n", "") + "## topic\n"),
+], ids=["dynamic", "conditional", "wrong-path", "echo", "redirect", "duplicate-add",
+        "prune", "short-tip", "wrong-tip", "branch", "diagnostic", "duplicate-receipt",
+        "failure", "missing-status", "socket", "oversize", "cr", "unicode-line",
+        "script-cr", "unknown-prefix", "unknown-tail", "head-limit", "mount", "ansi",
+        "wrong-preparation", "moved-status"])
+def test_chain_keeps_ambiguous_evidence(tmp_path, script, output):
+    assert evidence_cli(tmp_path, script, output)["status"] == "kept"
+
+
 def test_extract_first_git_stage_from_ssh_batch(tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()
